@@ -395,4 +395,50 @@ nameserver 2606:4700:4700::1111
             "no AAAA query for a v4 source"
         );
     }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn type3_relay_name_resolves_in_the_source_family_whichever_answer_is_first() {
+        // The relay name has an A and an AAAA record, and the nameserver answers
+        // AAAA at once and A later. A first-answer-wins lookup would hand a v4
+        // source the v6 relay; the lookup must ask for the source's family only.
+        let live = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let ns = live.local_addr().unwrap();
+        let live = Arc::new(live);
+        tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            loop {
+                let (n, src) = live.recv_from(&mut buf).await.unwrap();
+                let query = buf[..n].to_vec();
+                let (rtype, rdata, delay) = match qtype(&query) {
+                    260 => (260, b"\x00\x03\x05relay\x07example\x00".to_vec(), 0),
+                    1 => (1, vec![192, 0, 2, 128], 50),
+                    _ => (
+                        28,
+                        "2001:db8::128"
+                            .parse::<std::net::Ipv6Addr>()
+                            .unwrap()
+                            .octets()
+                            .to_vec(),
+                        0,
+                    ),
+                };
+                let (live, resp) = (live.clone(), reply(&query, &[(rtype, 60, rdata)]));
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                    live.send_to(&resp, src).await.unwrap();
+                });
+            }
+        });
+
+        for (source, relay) in [
+            ("10.0.0.1", "192.0.2.128"),
+            ("2001:db8::1", "2001:db8::128"),
+        ] {
+            let candidates = resolve_candidates_via(source.parse().unwrap(), &[ns])
+                .await
+                .unwrap();
+            let relays: Vec<_> = candidates.iter().map(|c| c.relay.to_string()).collect();
+            assert_eq!(relays, [relay], "source {source}");
+        }
+    }
 }
