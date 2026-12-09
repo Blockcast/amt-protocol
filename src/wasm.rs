@@ -9,6 +9,7 @@ use crate::igmp::{IgmpRecord, IgmpV3Report};
 use crate::messages::AmtMessage;
 use crate::mld::{MldRecord, MldV2Report};
 use crate::platform::wasm_platform::WasmPlatform;
+use crate::subscription::{Event, SubscriptionManager};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use wasm_bindgen::prelude::*;
@@ -663,6 +664,170 @@ pub fn decode_amt_message(data: &[u8]) -> Result<String, JsValue> {
     Ok(msg_type.to_string())
 }
 
+/// Sans-I/O AMT subscription manager for JavaScript.
+///
+/// The caller owns the socket and the timer: feed received datagrams to
+/// `handleDatagram`, call `tick` when `nextWakeupMs` is reached, and after every
+/// call drain `drainEvents()` and send each `transmit` payload to its
+/// `dst`/`port`. All times are `Date.now()`-style milliseconds.
+#[wasm_bindgen]
+pub struct JsSubscriptionManager {
+    inner: SubscriptionManager<WasmPlatform>,
+}
+
+fn amt_err(e: crate::error::AmtError) -> JsValue {
+    JsValue::from_str(&e.to_string())
+}
+
+fn parse_ip(s: &str) -> Result<IpAddr, JsValue> {
+    s.parse()
+        .map_err(|e| JsValue::from_str(&format!("Invalid IP address: {}", e)))
+}
+
+#[wasm_bindgen]
+impl JsSubscriptionManager {
+    /// @param relay_address - Relay IP (resolve DRIAD in the caller first)
+    /// @param relay_port - Optional port (default 2268)
+    /// @param keepalive_interval_secs - Optional keep-alive interval (default 60, 0 disables)
+    #[wasm_bindgen(constructor)]
+    pub fn new(
+        relay_address: &str,
+        relay_port: Option<u16>,
+        keepalive_interval_secs: Option<u32>,
+    ) -> Result<JsSubscriptionManager, JsValue> {
+        let mut config = AmtConfig::new(parse_ip(relay_address)?, relay_port);
+        if let Some(interval) = keepalive_interval_secs {
+            config = config.with_keepalive(interval);
+        }
+        Ok(JsSubscriptionManager {
+            inner: SubscriptionManager::new(config, Arc::new(WasmPlatform::new())),
+        })
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn state(&self) -> JsGatewayState {
+        self.inner.state().into()
+    }
+
+    #[wasm_bindgen(getter, js_name = groupCount)]
+    pub fn group_count(&self) -> usize {
+        self.inner.groups().len()
+    }
+
+    #[wasm_bindgen(getter, js_name = isClosed)]
+    pub fn is_closed(&self) -> bool {
+        self.inner.is_closed()
+    }
+
+    /// Subscribe to (source, group); `source` omitted/empty is ASM.
+    pub fn subscribe(
+        &mut self,
+        group: &str,
+        source: Option<String>,
+        now_ms: f64,
+    ) -> Result<(), JsValue> {
+        let key = group_key(group, source)?;
+        self.inner.subscribe(key, now_ms as u64).map_err(amt_err)
+    }
+
+    pub fn unsubscribe(
+        &mut self,
+        group: &str,
+        source: Option<String>,
+        now_ms: f64,
+    ) -> Result<(), JsValue> {
+        let key = group_key(group, source)?;
+        self.inner.unsubscribe(&key, now_ms as u64).map_err(amt_err)
+    }
+
+    /// Feed one datagram received from the relay.
+    #[wasm_bindgen(js_name = handleDatagram)]
+    pub fn handle_datagram(&mut self, data: &[u8], now_ms: f64) -> Result<(), JsValue> {
+        self.inner
+            .handle_datagram(data, now_ms as u64)
+            .map_err(amt_err)
+    }
+
+    pub fn tick(&mut self, now_ms: f64) -> Result<(), JsValue> {
+        self.inner.tick(now_ms as u64).map_err(amt_err)
+    }
+
+    /// Next time `tick` has work, or `undefined` when no timer is armed.
+    #[wasm_bindgen(js_name = nextWakeupMs)]
+    pub fn next_wakeup_ms(&self) -> Option<f64> {
+        self.inner.next_wakeup_ms().map(|t| t as f64)
+    }
+
+    /// Emits a Teardown when Active; afterwards `isClosed` is true.
+    pub fn shutdown(&mut self, now_ms: f64) -> Result<(), JsValue> {
+        self.inner.shutdown(now_ms as u64).map_err(amt_err)
+    }
+
+    /// Take every queued event, oldest first. Each is a plain object with a
+    /// `type` of `transmit` (`dst`, `port`, `payload`, `keepalive`), `data`
+    /// (`src`, `group`, `srcPort`, `dstPort`, `payload`), `handshakeComplete`
+    /// or `warning` (`message`).
+    #[wasm_bindgen(js_name = drainEvents)]
+    pub fn drain_events(&mut self) -> js_sys::Array {
+        let out = js_sys::Array::new();
+        while let Some(event) = self.inner.poll_event() {
+            out.push(&event_to_js(&event));
+        }
+        out
+    }
+}
+
+fn group_key(group: &str, source: Option<String>) -> Result<crate::gateway::GroupKey, JsValue> {
+    let source = match source.as_deref() {
+        None | Some("") => None,
+        Some(s) => Some(parse_ip(s)?),
+    };
+    Ok(crate::gateway::GroupKey {
+        group: parse_ip(group)?,
+        source,
+    })
+}
+
+fn event_to_js(event: &Event) -> js_sys::Object {
+    let object = js_sys::Object::new();
+    let bytes = |b: &[u8]| JsValue::from(js_sys::Uint8Array::from(b));
+    match event {
+        Event::Transmit {
+            dst,
+            port,
+            payload,
+            keepalive,
+            ..
+        } => {
+            set(&object, "type", "transmit".into());
+            set(&object, "dst", dst.to_string().into());
+            set(&object, "port", (*port).into());
+            set(&object, "payload", bytes(payload));
+            set(&object, "keepalive", (*keepalive).into());
+        }
+        Event::Data {
+            src,
+            group,
+            src_port,
+            dst_port,
+            payload,
+        } => {
+            set(&object, "type", "data".into());
+            set(&object, "src", src.to_string().into());
+            set(&object, "group", group.to_string().into());
+            set(&object, "srcPort", (*src_port).into());
+            set(&object, "dstPort", (*dst_port).into());
+            set(&object, "payload", bytes(payload));
+        }
+        Event::HandshakeComplete => set(&object, "type", "handshakeComplete".into()),
+        Event::Warning(e) => {
+            set(&object, "type", "warning".into());
+            set(&object, "message", e.to_string().into());
+        }
+    }
+    object
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -757,5 +922,215 @@ mod js_shape_tests {
             Some("192.0.2.7")
         );
         assert_eq!(get(&first, "ttl").as_f64(), Some(30.0));
+    }
+
+    // ---- JsSubscriptionManager ----
+
+    use crate::messages::GatewayAddress;
+
+    fn events(m: &mut JsSubscriptionManager) -> Vec<JsValue> {
+        m.drain_events().iter().collect()
+    }
+
+    fn ty(e: &JsValue) -> String {
+        get(e, "type").as_string().unwrap()
+    }
+
+    fn bytes_of(e: &JsValue) -> Vec<u8> {
+        js_sys::Uint8Array::new(&get(e, "payload")).to_vec()
+    }
+
+    fn nonce_of(wire: &[u8]) -> u32 {
+        u32::from_be_bytes([wire[4], wire[5], wire[6], wire[7]])
+    }
+
+    fn udp4(src: [u8; 4], dst: [u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut b = vec![
+            0x45,
+            0,
+            0,
+            (28 + payload.len()) as u8,
+            0,
+            0,
+            0x40,
+            0,
+            0x40,
+            17,
+            0,
+            0,
+        ];
+        b.extend_from_slice(&src);
+        b.extend_from_slice(&dst);
+        b.extend_from_slice(&[0x13, 0x8c, 0x13, 0x8d, 0, (8 + payload.len()) as u8, 0, 0]);
+        b.extend_from_slice(payload);
+        b
+    }
+
+    /// Discovery -> Advertisement -> Request -> Query -> Update; returns the
+    /// manager Active with `groups` subscribed and the Request nonce.
+    fn active(relay: &str, groups: &[(&str, &str)]) -> (JsSubscriptionManager, u32) {
+        let mut m = JsSubscriptionManager::new(relay, None, None).unwrap();
+        for (g, s) in groups {
+            m.subscribe(g, Some(s.to_string()), 1000.0).unwrap();
+        }
+        let sent = events(&mut m);
+        assert_eq!(
+            sent.len(),
+            1,
+            "only Discovery goes out before the handshake"
+        );
+        assert_eq!(get(&sent[0], "dst").as_string().as_deref(), Some(relay));
+        let advert = AmtMessage::RelayAdvertisement {
+            nonce: nonce_of(&bytes_of(&sent[0])),
+            relay_address: relay.parse().unwrap(),
+        };
+        m.handle_datagram(&advert.encode(), 1100.0).unwrap();
+        let request = bytes_of(&events(&mut m)[0]);
+        let nonce = nonce_of(&request);
+        let query = AmtMessage::MembershipQuery {
+            request_nonce: nonce,
+            response_mac: [0; 6],
+            query_data: vec![0x11; 12],
+            gateway_address: Some(GatewayAddress::from(
+                "198.51.100.7:40001"
+                    .parse::<std::net::SocketAddr>()
+                    .unwrap(),
+            )),
+        };
+        m.handle_datagram(&query.encode(), 1200.0).unwrap();
+        (m, nonce)
+    }
+
+    #[wasm_bindgen_test]
+    fn handshake_flushes_every_queued_group_in_one_update() {
+        let (mut m, _) = active(
+            "192.0.2.1",
+            &[("232.0.0.1", "10.0.0.1"), ("232.0.0.2", "10.0.0.1")],
+        );
+        let out = events(&mut m);
+        let types: Vec<_> = out.iter().map(ty).collect();
+        assert_eq!(types, ["transmit", "handshakeComplete"]);
+        assert_eq!(bytes_of(&out[0])[0], 0x05, "one Membership Update");
+        assert_eq!(get(&out[0], "keepalive").as_bool(), Some(false));
+        assert_eq!(m.state(), JsGatewayState::Active);
+        assert_eq!(m.group_count(), 2);
+        assert!(m.next_wakeup_ms().is_some(), "query timer armed");
+    }
+
+    #[wasm_bindgen_test]
+    fn data_is_demuxed_to_subscribed_groups_only() {
+        let (mut m, _) = active(
+            "192.0.2.1",
+            &[("232.0.0.1", "10.0.0.1"), ("232.0.0.2", "10.0.0.1")],
+        );
+        events(&mut m);
+        for (src, dst, body) in [
+            ([10, 0, 0, 1], [232, 0, 0, 1], b"one".as_slice()),
+            ([10, 0, 0, 1], [232, 0, 0, 2], b"two".as_slice()),
+            ([10, 0, 0, 1], [232, 0, 0, 9], b"foreign group".as_slice()),
+            ([10, 0, 0, 9], [232, 0, 0, 1], b"foreign source".as_slice()),
+        ] {
+            let d = AmtMessage::MulticastData {
+                ip_packet: udp4(src, dst, body),
+            };
+            m.handle_datagram(&d.encode(), 1300.0).unwrap();
+        }
+        let out = events(&mut m);
+        assert_eq!(out.len(), 2);
+        assert_eq!(
+            get(&out[0], "group").as_string().as_deref(),
+            Some("232.0.0.1")
+        );
+        assert_eq!(bytes_of(&out[0]), b"one");
+        assert_eq!(get(&out[0], "srcPort").as_f64(), Some(5004.0));
+        assert_eq!(get(&out[0], "dstPort").as_f64(), Some(5005.0));
+        assert_eq!(bytes_of(&out[1]), b"two");
+    }
+
+    #[wasm_bindgen_test]
+    fn unsubscribe_sends_block_and_stops_delivery() {
+        let (mut m, _) = active("192.0.2.1", &[("232.0.0.1", "10.0.0.1")]);
+        events(&mut m);
+        m.unsubscribe("232.0.0.1", Some("10.0.0.1".into()), 1400.0)
+            .unwrap();
+        let out = events(&mut m);
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            bytes_of(&out[0])[0],
+            0x05,
+            "BLOCK goes in a Membership Update"
+        );
+        assert_eq!(m.group_count(), 0);
+        let d = AmtMessage::MulticastData {
+            ip_packet: udp4([10, 0, 0, 1], [232, 0, 0, 1], b"x"),
+        };
+        m.handle_datagram(&d.encode(), 1500.0).unwrap();
+        assert!(events(&mut m).is_empty());
+    }
+
+    #[wasm_bindgen_test]
+    fn tick_after_the_query_period_sends_a_keepalive_request() {
+        let (mut m, _) = active("192.0.2.1", &[("232.0.0.1", "10.0.0.1")]);
+        events(&mut m);
+        let due = m.next_wakeup_ms().unwrap();
+        m.tick(due).unwrap();
+        let out = events(&mut m);
+        assert_eq!(bytes_of(&out[0])[0], 0x03, "a Request, not a bare Update");
+    }
+
+    #[wasm_bindgen_test]
+    fn unanswered_discovery_times_out_with_a_warning_then_gives_up() {
+        let mut m = JsSubscriptionManager::new("192.0.2.1", None, None).unwrap();
+        m.subscribe("232.0.0.1", Some("10.0.0.1".into()), 1000.0)
+            .unwrap();
+        events(&mut m);
+        let mut all = Vec::new();
+        while let Some(t) = m.next_wakeup_ms() {
+            m.tick(t).unwrap();
+            all.extend(events(&mut m));
+        }
+        assert!(
+            all.iter().any(|e| ty(e) == "warning"),
+            "give-up is reported"
+        );
+        assert_eq!(m.state(), JsGatewayState::Idle);
+    }
+
+    #[wasm_bindgen_test]
+    fn shutdown_sends_teardown_and_closes() {
+        let (mut m, _) = active("192.0.2.1", &[("232.0.0.1", "10.0.0.1")]);
+        events(&mut m);
+        m.shutdown(2000.0).unwrap();
+        let out = events(&mut m);
+        assert_eq!(bytes_of(&out[0])[0], 0x07, "Teardown");
+        assert!(m.is_closed());
+        assert!(m
+            .subscribe("232.0.0.2", Some("10.0.0.1".into()), 2100.0)
+            .is_err());
+    }
+
+    #[wasm_bindgen_test]
+    fn ipv6_relay_accepts_v6_groups_and_refuses_v4() {
+        let mut m = JsSubscriptionManager::new("2001:db8::1", None, None).unwrap();
+        assert!(m
+            .subscribe("232.0.0.1", Some("10.0.0.1".into()), 1000.0)
+            .is_err());
+        m.subscribe("ff3e::8000:1", Some("2001:db8::9".into()), 1000.0)
+            .unwrap();
+        let out = events(&mut m);
+        assert_eq!(
+            get(&out[0], "dst").as_string().as_deref(),
+            Some("2001:db8::1")
+        );
+    }
+
+    #[wasm_bindgen_test]
+    fn bad_addresses_are_rejected_at_the_boundary() {
+        assert!(JsSubscriptionManager::new("not-an-ip", None, None).is_err());
+        let mut m = JsSubscriptionManager::new("192.0.2.1", None, None).unwrap();
+        assert!(m.subscribe("nope", None, 1000.0).is_err());
+        assert!(m
+            .subscribe("232.0.0.1", Some("nope".into()), 1000.0)
+            .is_err());
     }
 }
