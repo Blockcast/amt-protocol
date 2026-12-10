@@ -38,7 +38,9 @@ pub const MAX_DISCOVERY_RETRIES: u32 = 3;
 /// unanswered, and RFC 7450 gives the two solicitations of the handshake the
 /// same retransmission rule (§5.2.3.4.3 for Relay Discovery, §5.2.3.5.3 for
 /// Request), so it takes the budget an unanswered Discovery already has rather
-/// than a number of its own.
+/// than a number of its own. The live budget is `max_retransmissions()`
+/// (`handshake_transmissions - 1`; 3 at the default of 4). With
+/// `handshake_transmissions` of 1 (or 0) a lost Request does not rediscover.
 pub const MAX_DISCOVERY_RESTARTS: u32 = MAX_DISCOVERY_RETRIES;
 
 /// [Unsolicited Report Interval]: the retransmissions of a state-change report
@@ -249,8 +251,10 @@ impl<P: Platform> SubscriptionManager<P> {
     }
 
     /// RFC 8777 §4.2.2: a relay found with D=0 names the address for the
-    /// Request; a D=1 relay is used as configured. `Ok(())` leaves the relay
-    /// the Request goes to in the inner gateway.
+    /// Request; a D=1 relay is used as configured. Returns `false` when the address is
+    /// refused. Side effect: `Ignore` (and the Validate-refused path in the
+    /// caller) points the inner gateway back at the configured relay via
+    /// `set_relay`.
     fn route_advertised(&mut self, advertised: IpAddr) -> bool {
         match &self.cfg.advertised_address {
             AdvertisedAddress::Adopt => true,
@@ -378,6 +382,10 @@ impl<P: Platform> SubscriptionManager<P> {
                 self.last_discovery_at_ms = None;
                 if !self.route_advertised(relay_address) {
                     // Candidate refused: back to Idle at the configured relay.
+                    // Terminal like any other give-up: stays Idle until the caller
+                    // subscribes again (no retry: the relay may keep advertising
+                    // a refused address).
+                    self.discovery_restarts = 0;
                     self.inner.reset();
                     self.inner
                         .set_relay(self.cfg.relay_address, self.cfg.relay_port);
@@ -653,7 +661,7 @@ impl<P: Platform> SubscriptionManager<P> {
             return Ok(());
         }
         // 2. Unanswered Request: restart relay discovery (RFC 7450 §5.2.3.5.3),
-        //    up to MAX_DISCOVERY_RESTARTS times, then give up to Idle. Before
+        //    up to max_retransmissions() times, then give up to Idle. Before
         //    this a single lost Request -- or its lost Query -- parked the
         //    manager in Idle for good: nothing re-armed it, so a subscription
         //    queued during the handshake was never announced at all.

@@ -759,6 +759,9 @@ impl JsSubscriptionManager {
             ("validate", Some(f)) => {
                 let f = SingleThreaded(f);
                 AdvertisedAddress::Validate(AddressPredicate::new(move |addr| {
+                    // Whole-struct capture: edition 2021 would otherwise capture
+                    // only `f.0` and bypass SingleThreaded's Send/Sync.
+                    let f = &f;
                     f.0.call1(&JsValue::NULL, &JsValue::from_str(&addr.to_string()))
                         .map(|v| v.is_truthy())
                         .unwrap_or(false)
