@@ -16,7 +16,7 @@ use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use crate::config::AmtConfig;
+use crate::config::{AdvertisedAddress, AmtConfig};
 use crate::error::{AmtError, Result};
 use crate::gateway::{AmtGateway, GatewayState, GroupKey};
 use crate::messages::{AmtMessage, GatewayAddress};
@@ -38,7 +38,9 @@ pub const MAX_DISCOVERY_RETRIES: u32 = 3;
 /// unanswered, and RFC 7450 gives the two solicitations of the handshake the
 /// same retransmission rule (§5.2.3.4.3 for Relay Discovery, §5.2.3.5.3 for
 /// Request), so it takes the budget an unanswered Discovery already has rather
-/// than a number of its own.
+/// than a number of its own. The live budget is `max_retransmissions()`
+/// (`handshake_transmissions - 1`; 3 at the default of 4). With
+/// `handshake_transmissions` of 1 (or 0) a lost Request does not rediscover.
 pub const MAX_DISCOVERY_RESTARTS: u32 = MAX_DISCOVERY_RETRIES;
 
 /// [Unsolicited Report Interval]: the retransmissions of a state-change report
@@ -59,6 +61,9 @@ pub struct SubscriptionManager<P: Platform> {
     /// it starts the query timer of RFC 7450 §5.2.3.5.4: while Active, the
     /// next keep-alive Request is due one interval after the later of the two.
     last_query_at_ms: Option<u64>,
+    /// Timeout of the Discovery / Request last sent; see `draw_timeout_ms`.
+    discovery_timeout_ms: u64,
+    request_timeout_ms: u64,
     discovery_retries: u32,
     /// Relay Discovery restarts caused by unanswered Requests since the last
     /// Membership Query was accepted; see `MAX_DISCOVERY_RESTARTS`. Unlike
@@ -114,6 +119,8 @@ impl<P: Platform> SubscriptionManager<P> {
             last_discovery_at_ms: None,
             last_request_at_ms: None,
             last_query_at_ms: None,
+            discovery_timeout_ms: DISCOVERY_TIMEOUT_MS,
+            request_timeout_ms: REQUEST_TIMEOUT_MS,
             discovery_retries: 0,
             discovery_restarts: 0,
             robustness: None,
@@ -217,7 +224,54 @@ impl<P: Platform> SubscriptionManager<P> {
             keepalive: false,
         });
         self.last_discovery_at_ms = Some(now_ms);
+        self.discovery_timeout_ms =
+            self.draw_timeout_ms(self.discovery_retries, DISCOVERY_TIMEOUT_MS);
         Ok(())
+    }
+
+    /// Timeout for the transmission that follows `retries` retransmissions.
+    /// Fixed (`fixed_ms`) unless `rfc7450_retransmit`, then random in
+    /// [1 s, min(1 s * 2^retries, 120 s)] (RFC 7450 §5.2.3.4.3, §5.2.3.5.3).
+    fn draw_timeout_ms(&self, retries: u32, fixed_ms: u64) -> u64 {
+        if !self.cfg.rfc7450_retransmit {
+            return fixed_ms;
+        }
+        const INITIAL_MS: u64 = 1_000;
+        const MAXIMUM_MS: u64 = 120_000;
+        let ceiling = (INITIAL_MS << retries.min(7)).min(MAXIMUM_MS);
+        let mut b = [0u8; 4];
+        self.platform.random_bytes(&mut b);
+        let r = u32::from_be_bytes(b) as u64;
+        INITIAL_MS + (ceiling - INITIAL_MS) * r / (u32::MAX as u64 + 1)
+    }
+
+    /// Retransmissions allowed per handshake exchange.
+    fn max_retransmissions(&self) -> u32 {
+        self.cfg.handshake_transmissions.saturating_sub(1)
+    }
+
+    /// RFC 8777 §4.2.2: a relay found with D=0 names the address for the
+    /// Request; a D=1 relay is used as configured. Returns `false` when the address is
+    /// refused. Side effect: `Ignore` (and the Validate-refused path in the
+    /// caller) points the inner gateway back at the configured relay via
+    /// `set_relay`.
+    fn route_advertised(&mut self, advertised: IpAddr) -> bool {
+        match &self.cfg.advertised_address {
+            AdvertisedAddress::Adopt => true,
+            AdvertisedAddress::Ignore => {
+                self.inner
+                    .set_relay(self.cfg.relay_address, self.cfg.relay_port);
+                true
+            }
+            AdvertisedAddress::Validate(allow) => {
+                let configured = self.cfg.relay_address;
+                let unicast = match advertised {
+                    IpAddr::V4(a) => !a.is_multicast() && a.octets()[0] < 240 && a.octets()[0] != 0,
+                    IpAddr::V6(a) => !a.is_multicast() && !a.is_unspecified(),
+                };
+                configured.is_ipv4() == advertised.is_ipv4() && unicast && allow.allows(advertised)
+            }
+        }
     }
 
     /// Feed a raw datagram (received on the AMT control socket) into the manager.
@@ -326,6 +380,19 @@ impl<P: Platform> SubscriptionManager<P> {
                 // count left over from a previous successful handshake.
                 self.discovery_retries = 0;
                 self.last_discovery_at_ms = None;
+                if !self.route_advertised(relay_address) {
+                    // Candidate refused: back to Idle at the configured relay.
+                    // Terminal like any other give-up: stays Idle until the caller
+                    // subscribes again (no retry: the relay may keep advertising
+                    // a refused address).
+                    self.discovery_restarts = 0;
+                    self.inner.reset();
+                    self.inner
+                        .set_relay(self.cfg.relay_address, self.cfg.relay_port);
+                    self.out_queue
+                        .push_back(Event::Warning(AmtError::DiscoveryFailed));
+                    return Ok(());
+                }
                 self.send_request(now_ms)
             }
             Err(e) => {
@@ -353,6 +420,7 @@ impl<P: Platform> SubscriptionManager<P> {
             keepalive: false,
         });
         self.last_request_at_ms = Some(now_ms);
+        self.request_timeout_ms = self.draw_timeout_ms(self.discovery_restarts, REQUEST_TIMEOUT_MS);
         Ok(())
     }
 
@@ -572,8 +640,8 @@ impl<P: Platform> SubscriptionManager<P> {
         // 1. Discovery retry / give-up.
         if self.inner.state() == GatewayState::Discovering {
             if let Some(t) = self.last_discovery_at_ms {
-                if now_ms.saturating_sub(t) >= DISCOVERY_TIMEOUT_MS {
-                    if self.discovery_retries < MAX_DISCOVERY_RETRIES {
+                if now_ms.saturating_sub(t) >= self.discovery_timeout_ms {
+                    if self.discovery_retries < self.max_retransmissions() {
                         // Re-send by resetting the inner gateway to Idle then starting again.
                         self.inner.reset();
                         self.discovery_retries += 1;
@@ -593,7 +661,7 @@ impl<P: Platform> SubscriptionManager<P> {
             return Ok(());
         }
         // 2. Unanswered Request: restart relay discovery (RFC 7450 §5.2.3.5.3),
-        //    up to MAX_DISCOVERY_RESTARTS times, then give up to Idle. Before
+        //    up to max_retransmissions() times, then give up to Idle. Before
         //    this a single lost Request -- or its lost Query -- parked the
         //    manager in Idle for good: nothing re-armed it, so a subscription
         //    queued during the handshake was never announced at all.
@@ -606,10 +674,10 @@ impl<P: Platform> SubscriptionManager<P> {
         //    instead of being taken for the new one.
         if self.inner.state() == GatewayState::Requesting {
             if let Some(t) = self.last_request_at_ms {
-                if now_ms.saturating_sub(t) >= REQUEST_TIMEOUT_MS {
+                if now_ms.saturating_sub(t) >= self.request_timeout_ms {
                     self.inner.reset();
                     self.last_request_at_ms = None;
-                    if self.discovery_restarts < MAX_DISCOVERY_RESTARTS {
+                    if self.discovery_restarts < self.max_retransmissions() {
                         self.discovery_restarts += 1;
                         self.inner
                             .set_relay(self.cfg.relay_address, self.cfg.relay_port);
@@ -667,12 +735,12 @@ impl<P: Platform> SubscriptionManager<P> {
         let mut candidates: Vec<u64> = Vec::with_capacity(3);
         if self.inner.state() == GatewayState::Discovering {
             if let Some(t) = self.last_discovery_at_ms {
-                candidates.push(t + DISCOVERY_TIMEOUT_MS);
+                candidates.push(t + self.discovery_timeout_ms);
             }
         }
         if self.inner.state() == GatewayState::Requesting {
             if let Some(t) = self.last_request_at_ms {
-                candidates.push(t + REQUEST_TIMEOUT_MS);
+                candidates.push(t + self.request_timeout_ms);
             }
         }
         if let Some(t) = self.query_timer_deadline_ms() {
@@ -745,6 +813,7 @@ impl<P: Platform> SubscriptionManager<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::AddressPredicate;
     use crate::messages::AmtMessage;
     use crate::platform::test_platform::TestPlatform;
 
@@ -2352,5 +2421,164 @@ mod tests {
         m.shutdown(1500).unwrap();
         let err = m.subscribe(k, 1600).unwrap_err();
         assert_eq!(err, AmtError::ShutdownInProgress);
+    }
+
+    // ---- BLO-21993 PR1b: handshake schedule and advertised-address routing ----
+
+    fn key1() -> GroupKey {
+        GroupKey {
+            group: "232.0.0.1".parse().unwrap(),
+            source: Some("10.0.0.1".parse().unwrap()),
+        }
+    }
+
+    fn mgr_with(f: impl FnOnce(&mut AmtConfig)) -> SubscriptionManager<TestPlatform> {
+        let mut cfg = AmtConfig::new("192.0.2.96".parse::<IpAddr>().unwrap(), Some(2268));
+        f(&mut cfg);
+        SubscriptionManager::new(cfg, Arc::new(TestPlatform::new()))
+    }
+
+    /// Subscribe, answer the Discovery with `advertised`, return the events.
+    fn advertise(m: &mut SubscriptionManager<TestPlatform>, advertised: &str) -> Vec<Event> {
+        m.subscribe(key1(), 1000).unwrap();
+        let nonce = discovery_nonce_from(&drain(m));
+        let advert = AmtMessage::RelayAdvertisement {
+            nonce,
+            relay_address: advertised.parse().unwrap(),
+        };
+        m.handle_datagram(&advert.encode(), 1100).unwrap();
+        drain(m)
+    }
+
+    fn request_dst(events: &[Event]) -> Option<IpAddr> {
+        events.iter().find_map(|ev| match ev {
+            Event::Transmit { dst, payload, .. } if payload[0] == 0x03 => Some(*dst),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn default_adopts_the_advertised_address() {
+        let mut m = mgr();
+        let ev = advertise(&mut m, "192.0.2.200");
+        assert_eq!(request_dst(&ev), Some("192.0.2.200".parse().unwrap()));
+    }
+
+    #[test]
+    fn d1_ignores_the_advertised_address() {
+        let mut m = mgr_with(|c| c.advertised_address = AdvertisedAddress::Ignore);
+        let ev = advertise(&mut m, "192.0.2.200");
+        assert_eq!(request_dst(&ev), Some("192.0.2.96".parse().unwrap()));
+        assert_eq!(m.relay_address(), Some("192.0.2.96".parse().unwrap()));
+    }
+
+    #[test]
+    fn d0_routes_to_a_valid_advertised_address() {
+        let mut m = mgr_with(|c| {
+            c.advertised_address = AdvertisedAddress::Validate(AddressPredicate::new(|_| true))
+        });
+        let ev = advertise(&mut m, "192.0.2.200");
+        assert_eq!(request_dst(&ev), Some("192.0.2.200".parse().unwrap()));
+    }
+
+    /// The TS `advertisedRequestAddress` rejections: not a unicast literal of
+    /// the relay's family, or refused by the caller's policy.
+    #[test]
+    fn d0_rejects_what_ts_advertised_request_address_rejects() {
+        for (relay, advertised, allow) in [
+            ("192.0.2.96", "224.0.0.1", true),
+            ("192.0.2.96", "240.0.0.1", true),
+            ("192.0.2.96", "0.1.2.3", true),
+            ("192.0.2.96", "2001:db8::1", true),
+            ("192.0.2.96", "192.0.2.200", false),
+            ("2001:db8::96", "ff02::1", true),
+            ("2001:db8::96", "::", true),
+            ("2001:db8::96", "192.0.2.1", true),
+            ("2001:db8::96", "2001:db8::200", false),
+        ] {
+            let mut m = {
+                let cfg = AmtConfig::new(relay.parse().unwrap(), Some(2268));
+                let mut cfg = cfg;
+                cfg.advertised_address =
+                    AdvertisedAddress::Validate(AddressPredicate::new(move |_| allow));
+                SubscriptionManager::new(cfg, Arc::new(TestPlatform::new()))
+            };
+            m.subscribe(
+                if relay.contains(':') {
+                    GroupKey {
+                        group: "ff3e::1".parse().unwrap(),
+                        source: Some("2001:db8::1".parse().unwrap()),
+                    }
+                } else {
+                    key1()
+                },
+                1000,
+            )
+            .unwrap();
+            let nonce = discovery_nonce_from(&drain(&mut m));
+            let advert = AmtMessage::RelayAdvertisement {
+                nonce,
+                relay_address: advertised.parse().unwrap(),
+            };
+            m.handle_datagram(&advert.encode(), 1100).unwrap();
+            let ev = drain(&mut m);
+            assert_eq!(
+                request_dst(&ev),
+                None,
+                "{relay} <- {advertised}: no Request"
+            );
+            assert!(
+                ev.iter()
+                    .any(|e| matches!(e, Event::Warning(AmtError::DiscoveryFailed))),
+                "{relay} <- {advertised}: candidate fails"
+            );
+            assert_eq!(m.state(), GatewayState::Idle);
+            assert_eq!(m.relay_address(), Some(relay.parse().unwrap()));
+        }
+    }
+
+    #[test]
+    fn transmissions_knob_bounds_discovery_sends() {
+        let mut m = mgr_with(|c| c.handshake_transmissions = 2);
+        m.subscribe(key1(), 1000).unwrap();
+        let mut sent = sent_types(&drain(&mut m)).len();
+        let mut t = 1000;
+        let mut failed = false;
+        for _ in 0..6 {
+            t += DISCOVERY_TIMEOUT_MS;
+            m.tick(t).unwrap();
+            let ev = drain(&mut m);
+            sent += sent_types(&ev).len();
+            failed |= ev
+                .iter()
+                .any(|e| matches!(e, Event::Warning(AmtError::DiscoveryFailed)));
+            if failed {
+                break;
+            }
+        }
+        assert_eq!((sent, failed), (2, true));
+    }
+
+    #[test]
+    fn rfc7450_timeouts_are_jittered_and_grow() {
+        let mut m = mgr_with(|c| {
+            c.rfc7450_retransmit = true;
+            c.handshake_transmissions = 8;
+        });
+        m.subscribe(key1(), 0).unwrap();
+        drain(&mut m);
+        let mut t = 0;
+        for retries in 0..7u32 {
+            let due = m.next_wakeup_ms().unwrap();
+            let ceiling = (1_000u64 << retries).min(120_000);
+            assert!(
+                due - t >= 1_000 && due - t <= ceiling,
+                "retry {retries}: {} not in [1000, {ceiling}]",
+                due - t
+            );
+            t = due;
+            m.tick(t).unwrap();
+            assert_eq!(sent_types(&drain(&mut m)), vec![0x01]);
+        }
     }
 }
