@@ -88,8 +88,16 @@ jobs:
           CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
         run: |
           set -euo pipefail
-          cargo test --target wasm32-unknown-unknown --lib js_shape --locked 2>&1 | tee shape.log
-          grep -q 'test result: ok. 10 passed' shape.log
+          cargo test --target wasm32-unknown-unknown --lib js_shape_tests:: --locked -- candidates_are addresses_are 2>&1 | tee shape.log
+          grep -q 'test result: ok. 2 passed' shape.log
+      # JsSubscriptionManager: every other js_shape_tests test (BLO-21993).
+      - name: JsSubscriptionManager (Node)
+        env:
+          CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
+        run: |
+          set -euo pipefail
+          cargo test --target wasm32-unknown-unknown --lib js_shape_tests:: --locked -- --skip candidates_are --skip addresses_are 2>&1 | tee sub.log
+          grep -q 'test result: ok. 10 passed' sub.log
 
   fuzz:
     timeout-minutes: 45  # BLO-44648: keep the job bounded
