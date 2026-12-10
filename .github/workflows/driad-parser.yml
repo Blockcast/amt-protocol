@@ -89,7 +89,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --target wasm32-unknown-unknown --lib js_shape --locked 2>&1 | tee shape.log
-          grep -q 'test result: ok. 2 passed' shape.log
+          grep -q 'test result: ok. 10 passed' shape.log
 
   fuzz:
     timeout-minutes: 45  # BLO-44648: keep the job bounded
