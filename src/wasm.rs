@@ -681,12 +681,16 @@ fn amt_err(e: crate::error::AmtError) -> JsValue {
 
 /// JS clock -> u64 ms. `as u64` would turn NaN/negative into 0 and Infinity
 /// into u64::MAX (overflowing the timer arithmetic), so reject them.
+/// 2^53-1: the largest integer a JS number holds exactly; also keeps the
+/// core's `now + delay` far from u64 overflow.
+const MAX_SAFE_MS: f64 = 9_007_199_254_740_991.0;
+
 fn ms(now: f64) -> Result<u64, JsValue> {
-    if now.is_finite() && now >= 0.0 {
+    if now.is_finite() && (0.0..=MAX_SAFE_MS).contains(&now) {
         Ok(now as u64)
     } else {
         Err(JsValue::from_str(
-            "now_ms must be a finite, non-negative number",
+            "now_ms must be a finite number in [0, 2^53-1]",
         ))
     }
 }
@@ -775,8 +779,9 @@ impl JsSubscriptionManager {
     }
 
     /// Emits a Teardown when Active; afterwards `isClosed` is true.
-    pub fn shutdown(&mut self, now_ms: f64) -> Result<(), JsValue> {
-        self.inner.shutdown(ms(now_ms)?).map_err(amt_err)
+    pub fn shutdown(&mut self, _now_ms: f64) -> Result<(), JsValue> {
+        // The core ignores the clock on shutdown; don't fail teardown on a bad one.
+        self.inner.shutdown(0).map_err(amt_err)
     }
 
     /// Take every queued event, oldest first. Each is a plain object with a
@@ -1140,7 +1145,7 @@ mod js_shape_tests {
     #[wasm_bindgen_test]
     fn non_finite_or_negative_clock_is_rejected() {
         let mut m = JsSubscriptionManager::new("192.0.2.1", None, None).unwrap();
-        for bad in [f64::NAN, f64::INFINITY, -1.0] {
+        for bad in [f64::NAN, f64::INFINITY, -1.0, 1e20] {
             assert!(m.tick(bad).is_err());
             assert!(m.subscribe("232.0.0.1", None, bad).is_err());
         }
@@ -1163,7 +1168,7 @@ mod js_shape_tests {
     }
 
     #[wasm_bindgen_test]
-    fn bad_addresses_are_rejected_at_the_boundary() {
+    fn malformed_ips_are_rejected_at_the_boundary() {
         assert!(JsSubscriptionManager::new("not-an-ip", None, None).is_err());
         let mut m = JsSubscriptionManager::new("192.0.2.1", None, None).unwrap();
         assert!(m.subscribe("nope", None, 1000.0).is_err());
