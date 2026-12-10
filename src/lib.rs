@@ -55,7 +55,7 @@ pub mod ffi;
 #[cfg(feature = "jni")]
 pub mod jni;
 
-pub use config::AmtConfig;
+pub use config::{AddressPredicate, AdvertisedAddress, AmtConfig};
 pub use constants::*;
 pub use driad::{DriadAddress, DriadCandidate, DriadRelayAddress, DriadResolver};
 pub use error::{AmtError, Result};

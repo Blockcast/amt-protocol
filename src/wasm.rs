@@ -2,7 +2,7 @@
 //!
 //! Exposes Rust AMT protocol implementation to JavaScript/TypeScript.
 
-use crate::config::AmtConfig;
+use crate::config::{AddressPredicate, AdvertisedAddress, AmtConfig};
 use crate::driad::{DriadAddress, DriadCandidate, DriadRelayAddress, DriadResolver};
 use crate::gateway::{AmtGateway, GatewayState};
 use crate::igmp::{IgmpRecord, IgmpV3Report};
@@ -675,6 +675,12 @@ pub struct JsSubscriptionManager {
     inner: SubscriptionManager<WasmPlatform>,
 }
 
+/// wasm32-unknown-unknown has no threads; the `Send + Sync` the core's
+/// predicate requires is vacuous there.
+struct SingleThreaded<T>(T);
+unsafe impl<T> Send for SingleThreaded<T> {}
+unsafe impl<T> Sync for SingleThreaded<T> {}
+
 fn amt_err(e: crate::error::AmtError) -> JsValue {
     JsValue::from_str(&e.to_string())
 }
@@ -715,6 +721,60 @@ impl JsSubscriptionManager {
         if let Some(interval) = keepalive_interval_secs {
             config = config.with_keepalive(interval);
         }
+        Ok(JsSubscriptionManager {
+            inner: SubscriptionManager::new(config, Arc::new(WasmPlatform::new())),
+        })
+    }
+
+    /// Constructor with the handshake knobs the browser caller needs.
+    ///
+    /// @param handshake_transmissions - Transmissions per Discovery / Request (default 4)
+    /// @param rfc7450_retransmit - Jittered RFC 7450 retransmit timeouts instead of fixed 5 s
+    /// @param advertised - "adopt" (default), "ignore" (D=1: Request goes to the configured
+    ///   relay) or "validate" (D=0: Request goes to the advertised address if it is a unicast
+    ///   address of the relay's family and `address_allowed` returns true for it)
+    /// @param address_allowed - `(address: string) => boolean`, required for "validate"
+    #[wasm_bindgen(js_name = withOptions)]
+    pub fn with_options(
+        relay_address: &str,
+        relay_port: Option<u16>,
+        keepalive_interval_secs: Option<u32>,
+        handshake_transmissions: u32,
+        rfc7450_retransmit: bool,
+        advertised: &str,
+        address_allowed: Option<js_sys::Function>,
+    ) -> Result<JsSubscriptionManager, JsValue> {
+        let mut config = AmtConfig::new(parse_ip(relay_address)?, relay_port);
+        if let Some(interval) = keepalive_interval_secs {
+            config = config.with_keepalive(interval);
+        }
+        if handshake_transmissions == 0 {
+            return Err(JsValue::from_str("handshake_transmissions must be >= 1"));
+        }
+        config.handshake_transmissions = handshake_transmissions;
+        config.rfc7450_retransmit = rfc7450_retransmit;
+        config.advertised_address = match (advertised, address_allowed) {
+            ("adopt", _) => AdvertisedAddress::Adopt,
+            ("ignore", _) => AdvertisedAddress::Ignore,
+            ("validate", Some(f)) => {
+                let f = SingleThreaded(f);
+                AdvertisedAddress::Validate(AddressPredicate::new(move |addr| {
+                    f.0.call1(&JsValue::NULL, &JsValue::from_str(&addr.to_string()))
+                        .map(|v| v.is_truthy())
+                        .unwrap_or(false)
+                }))
+            }
+            ("validate", None) => {
+                return Err(JsValue::from_str(
+                    "advertised=validate needs address_allowed",
+                ))
+            }
+            _ => {
+                return Err(JsValue::from_str(
+                    "advertised must be adopt|ignore|validate",
+                ))
+            }
+        };
         Ok(JsSubscriptionManager {
             inner: SubscriptionManager::new(config, Arc::new(WasmPlatform::new())),
         })
