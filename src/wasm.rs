@@ -823,7 +823,8 @@ impl JsSubscriptionManager {
         self.inner.unsubscribe(&key, ms(now_ms)?).map_err(amt_err)
     }
 
-    /// Feed one datagram received from the relay.
+    /// Feed one datagram received from the relay. The caller checks the sender:
+    /// only a Relay Advertisement may come from another address (anycast).
     #[wasm_bindgen(js_name = handleDatagram)]
     pub fn handle_datagram(&mut self, data: &[u8], now_ms: f64) -> Result<(), JsValue> {
         self.inner

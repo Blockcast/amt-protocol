@@ -4,9 +4,12 @@
 
 mod common;
 
+use amt_protocol::messages::AmtMessage;
 use amt_protocol::native::AsyncAmtGateway;
 use common::fake_relay::{synth_v4_udp, synth_v6_udp, FakeRelay};
+use std::net::SocketAddr;
 use std::time::Duration;
+use tokio::net::UdpSocket;
 
 #[tokio::test(flavor = "current_thread")]
 async fn oneshot_happy_path_v4() {
@@ -423,4 +426,128 @@ async fn keepalive_requests_survive_a_relay_rotating_its_mac_secret() {
     assert_eq!(count(1), 1, "no re-handshake: {types:?}");
     assert!(count(3) >= 6, "one Request per cycle: {types:?}");
     gw.shutdown().await.unwrap();
+}
+
+/// The next message from a gateway, and the gateway's address.
+async fn from_gateway(relay: &UdpSocket) -> (AmtMessage, SocketAddr) {
+    let mut buf = [0u8; 2048];
+    let (n, gateway) = tokio::time::timeout(Duration::from_secs(5), relay.recv_from(&mut buf))
+        .await
+        .expect("nothing from the gateway")
+        .unwrap();
+    (AmtMessage::decode(&buf[..n]).unwrap(), gateway)
+}
+
+/// An anycast deployment, up to the gateway's Request: the Discovery goes to
+/// 127.0.0.1, and the relay answers it from its own address, which its
+/// Advertisement names. Returns the gateway, that relay's socket, the
+/// gateway's address and the Request Nonce.
+///
+/// 127.0.0.2 is configured on Linux and not on a stock macOS; CI is Linux.
+async fn requesting_through_anycast() -> (AsyncAmtGateway, UdpSocket, SocketAddr, u32) {
+    let anycast = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let port = anycast.local_addr().unwrap().port();
+    let relay = UdpSocket::bind(("127.0.0.2", port)).await.unwrap();
+
+    let gw = AsyncAmtGateway::builder("127.0.0.1".parse().unwrap())
+        .relay_port(port)
+        .keepalive(Duration::from_secs(1))
+        .build()
+        .await
+        .unwrap();
+    gw.subscribe(
+        "232.0.0.1".parse().unwrap(),
+        Some("10.0.0.1".parse().unwrap()),
+    )
+    .await
+    .unwrap();
+
+    let (AmtMessage::RelayDiscovery { nonce }, gateway) = from_gateway(&anycast).await else {
+        panic!("expected a Relay Discovery");
+    };
+    let relay_address = "127.0.0.2".parse().unwrap();
+    let advertisement = AmtMessage::RelayAdvertisement {
+        nonce,
+        relay_address,
+    };
+    relay
+        .send_to(&advertisement.encode(), gateway)
+        .await
+        .unwrap();
+    let (AmtMessage::Request { request_nonce, .. }, _) = from_gateway(&relay).await else {
+        panic!("expected a Request");
+    };
+    (gw, relay, gateway, request_nonce)
+}
+
+fn query(request_nonce: u32, response_mac: [u8; 6]) -> Vec<u8> {
+    AmtMessage::MembershipQuery {
+        request_nonce,
+        response_mac,
+        query_data: vec![0x11; 12],
+        gateway_address: None,
+    }
+    .encode()
+}
+
+/// RFC 7450 §5.2.3.5.4: a Query counts only from the relay the Request went to,
+/// even with the right nonce.
+#[tokio::test(flavor = "current_thread")]
+async fn a_query_from_another_sender_is_ignored() {
+    let (_gw, relay, gateway, nonce) = requesting_through_anycast().await;
+    let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    other.send_to(&query(nonce, [9; 6]), gateway).await.unwrap();
+    relay.send_to(&query(nonce, [1; 6]), gateway).await.unwrap();
+
+    let (AmtMessage::MembershipUpdate { response_mac, .. }, _) = from_gateway(&relay).await else {
+        panic!("expected a Membership Update");
+    };
+    assert_eq!(response_mac, [1; 6], "the Update answers the relay's Query");
+}
+
+/// RFC 7450 §5.2.3.3: Multicast Data counts only from the relay in use.
+#[tokio::test(flavor = "current_thread")]
+async fn data_from_another_sender_is_ignored() {
+    let (gw, relay, gateway, nonce) = requesting_through_anycast().await;
+    let mut data_rx = gw.subscribe_data();
+    relay.send_to(&query(nonce, [1; 6]), gateway).await.unwrap();
+    from_gateway(&relay).await;
+
+    let data = |payload: &[u8]| {
+        let ip_packet = synth_v4_udp([10, 0, 0, 1], [232, 0, 0, 1], 5004, 5005, payload);
+        AmtMessage::MulticastData { ip_packet }.encode()
+    };
+    let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    other.send_to(&data(b"other"), gateway).await.unwrap();
+    // Discovery is over, so not even the start of an Advertisement counts.
+    other.send_to(&[2], gateway).await.unwrap();
+    relay.send_to(&data(b"relay"), gateway).await.unwrap();
+
+    let evt = tokio::time::timeout(Duration::from_secs(5), data_rx.recv())
+        .await
+        .expect("timed out waiting for the relay's data")
+        .unwrap();
+    assert_eq!(&evt.payload[..], b"relay");
+    assert_eq!(
+        gw.rx_datagrams(),
+        3,
+        "the Advertisement, the Query and the relay's data"
+    );
+}
+
+/// The query timer (RFC 7450 §5.2.3.5.4) also runs while datagrams keep
+/// arriving, whoever sends them. The sender never pauses, so the gateway's
+/// socket is never empty, even on a busy machine.
+#[tokio::test(flavor = "current_thread")]
+async fn keepalive_requests_continue_under_steady_traffic() {
+    let (_gw, relay, gateway, nonce) = requesting_through_anycast().await;
+    relay.send_to(&query(nonce, [1; 6]), gateway).await.unwrap();
+    from_gateway(&relay).await;
+
+    let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    tokio::spawn(async move { while other.send_to(&[6], gateway).await.is_ok() {} });
+    for _ in 0..3 {
+        let (message, _) = from_gateway(&relay).await;
+        assert!(matches!(message, AmtMessage::Request { .. }), "{message:?}");
+    }
 }

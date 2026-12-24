@@ -49,7 +49,7 @@ pub async fn handshake(sock: &UdpSocket, relay: SocketAddr) -> Result<()> {
         sock.send_to(&AmtMessage::RelayDiscovery { nonce }.encode(), relay)
             .await?;
         let deadline = Instant::now() + Duration::from_millis(DISCOVERY_TIMEOUT_MS);
-        advertised = recv_matching(sock, &mut buf, deadline, |_, msg| match msg {
+        advertised = recv_matching(sock, &mut buf, deadline, |_, _, msg| match msg {
             AmtMessage::RelayAdvertisement {
                 nonce: n,
                 relay_address,
@@ -73,10 +73,12 @@ pub async fn handshake(sock: &UdpSocket, relay: SocketAddr) -> Result<()> {
     };
     sock.send_to(&request.encode(), target).await?;
     let deadline = Instant::now() + Duration::from_millis(REQUEST_TIMEOUT_MS);
-    let limited = recv_matching(sock, &mut buf, deadline, |raw, msg| match msg {
+    let limited = recv_matching(sock, &mut buf, deadline, |from, raw, msg| match msg {
         AmtMessage::MembershipQuery {
             request_nonce: n, ..
-        } if n == request_nonce => Some(raw[1] & QUERY_L_FLAG != 0),
+        } if n == request_nonce && super::from_relay(from, relay, Some(advertised)) => {
+            Some(raw[1] & QUERY_L_FLAG != 0)
+        }
         _ => None,
     })
     .await?
@@ -94,16 +96,20 @@ async fn recv_matching<T>(
     sock: &UdpSocket,
     buf: &mut [u8],
     deadline: Instant,
-    mut pick: impl FnMut(&[u8], AmtMessage) -> Option<T>,
+    mut pick: impl FnMut(SocketAddr, &[u8], AmtMessage) -> Option<T>,
 ) -> Result<Option<T>> {
     loop {
+        // `timeout_at` looks at the clock only when no datagram is waiting.
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
         let Ok(received) = timeout_at(deadline, sock.recv_from(buf)).await else {
             return Ok(None);
         };
-        let (n, _) = received?;
+        let (n, from) = received?;
         let raw = &buf[..n];
         if let Ok(msg) = AmtMessage::decode(raw) {
-            if let Some(found) = pick(raw, msg) {
+            if let Some(found) = pick(from, raw, msg) {
                 return Ok(Some(found));
             }
         }
@@ -121,8 +127,9 @@ mod tests {
     use super::*;
 
     /// A relay that answers Discovery and a Request, with the L flag on its
-    /// Query set as given.
-    async fn relay(limited: bool) -> SocketAddr {
+    /// Query set as given. `other`, if any, sends its own Query without the L
+    /// flag, for the same Request, ahead of the relay's.
+    async fn relay(limited: bool, other: Option<UdpSocket>) -> SocketAddr {
         let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = sock.local_addr().unwrap();
         tokio::spawn(async move {
@@ -143,6 +150,9 @@ mod tests {
                             gateway_address: None,
                         }
                         .encode();
+                        if let Some(other) = &other {
+                            other.send_to(&query, src).await.unwrap();
+                        }
                         if limited {
                             query[1] |= QUERY_L_FLAG;
                         }
@@ -159,7 +169,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn handshake_accepts_a_query_without_the_l_flag() {
         let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        handshake(&sock, relay(false).await)
+        handshake(&sock, relay(false, None).await)
             .await
             .expect("connected");
     }
@@ -167,7 +177,34 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn handshake_refuses_a_relay_whose_query_sets_the_l_flag() {
         let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let err = handshake(&sock, relay(true).await).await.unwrap_err();
+        let err = handshake(&sock, relay(true, None).await).await.unwrap_err();
         assert!(err.to_string().contains("L flag"), "{err:#}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn handshake_ignores_a_query_from_another_sender() {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let err = handshake(&sock, relay(true, Some(other)).await)
+            .await
+            .expect_err("only the relay's Query counts, and it sets the L flag");
+        assert!(err.to_string().contains("L flag"), "{err:#}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_wait_ends_at_its_deadline_under_steady_traffic() {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        // Never pauses, so `sock` is never empty.
+        tokio::spawn(async move { while other.send_to(&[6], addr).await.is_ok() {} });
+
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let mut buf = [0u8; 2048];
+        let wait = recv_matching(&sock, &mut buf, deadline, |_, _, _| None::<()>);
+        let found = timeout_at(deadline + Duration::from_secs(5), wait)
+            .await
+            .expect("still waiting 5 s after the deadline");
+        assert_eq!(found.unwrap(), None);
     }
 }
