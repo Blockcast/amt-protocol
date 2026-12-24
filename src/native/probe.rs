@@ -73,16 +73,29 @@ pub async fn handshake(sock: &UdpSocket, relay: SocketAddr) -> Result<()> {
     };
     sock.send_to(&request.encode(), target).await?;
     let deadline = Instant::now() + Duration::from_millis(REQUEST_TIMEOUT_MS);
+    // Queries answering this Request that the sender check ignored.
+    let mut ignored: Option<(u64, SocketAddr)> = None;
     let limited = recv_matching(sock, &mut buf, deadline, |from, raw, msg| match msg {
         AmtMessage::MembershipQuery {
             request_nonce: n, ..
-        } if n == request_nonce && super::from_relay(from, relay, Some(advertised)) => {
-            Some(raw[1] & QUERY_L_FLAG != 0)
+        } if n == request_nonce => {
+            if super::from_relay(from, relay, Some(advertised)) {
+                Some(raw[1] & QUERY_L_FLAG != 0)
+            } else {
+                ignored = Some((ignored.map_or(0, |(count, _)| count) + 1, from));
+                None
+            }
         }
         _ => None,
     })
     .await?
-    .ok_or_else(|| anyhow!("no Membership Query from {target}"))?;
+    .ok_or_else(|| match ignored {
+        None => anyhow!("no Membership Query from {target}"),
+        Some((count, from)) => anyhow!(
+            "no Membership Query from {target}; ignored {count} from another sender \
+             (last {from}), so the relay likely answers from another address or port"
+        ),
+    })?;
     if limited {
         bail!("{target} is not accepting new gateways (Membership Query L flag set)");
     }
@@ -129,7 +142,8 @@ mod tests {
     /// A relay that answers Discovery and a Request, with the L flag on its
     /// Query set as given. `other`, if any, sends its own Query without the L
     /// flag, for the same Request, ahead of the relay's.
-    async fn relay(limited: bool, other: Option<UdpSocket>) -> SocketAddr {
+    /// With `limited` None the relay sends no Query of its own.
+    async fn relay(limited: Option<bool>, other: Option<UdpSocket>) -> SocketAddr {
         let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = sock.local_addr().unwrap();
         tokio::spawn(async move {
@@ -153,6 +167,7 @@ mod tests {
                         if let Some(other) = &other {
                             other.send_to(&query, src).await.unwrap();
                         }
+                        let Some(limited) = limited else { continue };
                         if limited {
                             query[1] |= QUERY_L_FLAG;
                         }
@@ -169,7 +184,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn handshake_accepts_a_query_without_the_l_flag() {
         let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        handshake(&sock, relay(false, None).await)
+        handshake(&sock, relay(Some(false), None).await)
             .await
             .expect("connected");
     }
@@ -177,7 +192,9 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn handshake_refuses_a_relay_whose_query_sets_the_l_flag() {
         let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let err = handshake(&sock, relay(true, None).await).await.unwrap_err();
+        let err = handshake(&sock, relay(Some(true), None).await)
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("L flag"), "{err:#}");
     }
 
@@ -185,10 +202,22 @@ mod tests {
     async fn handshake_ignores_a_query_from_another_sender() {
         let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let err = handshake(&sock, relay(true, Some(other)).await)
+        let err = handshake(&sock, relay(Some(true), Some(other)).await)
             .await
             .expect_err("only the relay's Query counts, and it sets the L flag");
         assert!(err.to_string().contains("L flag"), "{err:#}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn handshake_names_the_sender_check_when_the_query_comes_from_elsewhere() {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let from = other.local_addr().unwrap();
+        let err = handshake(&sock, relay(None, Some(other)).await)
+            .await
+            .expect_err("no Query from the relay");
+        let want = format!("ignored 1 from another sender (last {from})");
+        assert!(err.to_string().contains(&want), "{err:#}");
     }
 
     #[tokio::test(flavor = "current_thread")]

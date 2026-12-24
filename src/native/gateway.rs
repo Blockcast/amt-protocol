@@ -18,6 +18,7 @@ use tokio::time::Instant;
 use super::platform::NativePlatform;
 use crate::config::AmtConfig;
 use crate::driad::DriadRelayAddress;
+use crate::error::AmtError;
 use crate::gateway::{GatewayState, GroupKey};
 use crate::messages::MessageType;
 use crate::subscription::{Event, SubscriptionManager};
@@ -339,6 +340,9 @@ async fn run_task(
     let mut mgr = SubscriptionManager::new(cfg, platform.clone());
     let mut buf = vec![0u8; recv_buf_bytes];
     let mut shutdown_ack: Option<oneshot::Sender<Result<()>>> = None;
+    // Datagrams the sender check ignored since the manager last gave up: how
+    // many, and the latest sender.
+    let mut ignored: Option<(u64, SocketAddr)> = None;
 
     loop {
         // Compute next wake. If no timer is armed, sleep a long time.
@@ -365,6 +369,8 @@ async fn run_task(
                                 && buf[..n].first()
                                     == Some(&(MessageType::RelayAdvertisement as u8))) =>
                     {
+                        ignored = Some((ignored.map_or(0, |(count, _)| count) + 1, from));
+                        // Never louder: any stranger can send these.
                         tracing::debug!(target: "amt", %from, "ignored: not from the relay in use");
                     }
                     Ok((n, _)) => {
@@ -440,9 +446,21 @@ async fn run_task(
                     state.store(state_to_u8(GatewayState::Active), Ordering::SeqCst);
                     tracing::info!(target: "amt", "AMT tunnel up");
                 }
-                Event::Warning(e) => {
-                    tracing::warn!(target: "amt", error=?e, "subscription warning");
-                }
+                Event::Warning(e) => match (&e, ignored) {
+                    // The manager gives up once per connection attempt.
+                    (AmtError::QueryFailed | AmtError::DiscoveryFailed, Some((count, from))) => {
+                        tracing::warn!(
+                            target: "amt",
+                            error = ?e,
+                            ignored = count,
+                            last_from = %from,
+                            "gave up after ignoring datagrams not from the relay in use; \
+                             the relay likely answers from another address or port"
+                        );
+                        ignored = None;
+                    }
+                    _ => tracing::warn!(target: "amt", error=?e, "subscription warning"),
+                },
             }
         }
         state.store(state_to_u8(mgr.state()), Ordering::SeqCst);
