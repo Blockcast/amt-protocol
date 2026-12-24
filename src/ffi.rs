@@ -429,7 +429,14 @@ pub unsafe extern "C" fn amt_gateway_handle_query(
     len: usize,
     out_query_data: *mut AmtBuffer,
 ) -> AmtResult {
-    if handle.is_null() || data.is_null() || out_query_data.is_null() {
+    if out_query_data.is_null() {
+        return AmtResult::NullPointer;
+    }
+    // First, so that the caller can free it whatever happens next.
+    unsafe {
+        *out_query_data = AmtBuffer::null();
+    }
+    if handle.is_null() || data.is_null() {
         return AmtResult::NullPointer;
     }
 
@@ -454,19 +461,9 @@ pub unsafe extern "C" fn amt_gateway_handle_query(
                 }
                 AmtResult::Ok
             }
-            Err(e) => {
-                unsafe {
-                    *out_query_data = AmtBuffer::null();
-                }
-                e.into()
-            }
+            Err(e) => e.into(),
         },
-        _ => {
-            unsafe {
-                *out_query_data = AmtBuffer::null();
-            }
-            AmtResult::InvalidArgument
-        }
+        _ => AmtResult::InvalidArgument,
     }
 }
 
@@ -536,7 +533,14 @@ pub unsafe extern "C" fn amt_gateway_handle_data(
     len: usize,
     out_packet: *mut AmtBuffer,
 ) -> AmtResult {
-    if handle.is_null() || data.is_null() || out_packet.is_null() {
+    if out_packet.is_null() {
+        return AmtResult::NullPointer;
+    }
+    // First, so that the caller can free it whatever happens next.
+    unsafe {
+        *out_packet = AmtBuffer::null();
+    }
+    if handle.is_null() || data.is_null() {
         return AmtResult::NullPointer;
     }
 
@@ -556,19 +560,9 @@ pub unsafe extern "C" fn amt_gateway_handle_data(
                 }
                 AmtResult::Ok
             }
-            Err(e) => {
-                unsafe {
-                    *out_packet = AmtBuffer::null();
-                }
-                e.into()
-            }
+            Err(e) => e.into(),
         },
-        _ => {
-            unsafe {
-                *out_packet = AmtBuffer::null();
-            }
-            AmtResult::InvalidArgument
-        }
+        _ => AmtResult::InvalidArgument,
     }
 }
 
@@ -1014,6 +1008,34 @@ mod tests {
             unsafe { amt_gateway_rebind_teardown(handle, ptr::null_mut()) },
             AmtResult::NullPointer
         );
+        unsafe { amt_gateway_free(handle) };
+    }
+
+    /// So that a caller can free the buffer after any error of a message.
+    #[test]
+    fn a_message_that_cannot_be_read_leaves_a_null_buffer() {
+        let relay = CString::new("192.0.2.1").unwrap();
+        let mut handle: AmtGatewayHandle = ptr::null_mut();
+        assert_eq!(
+            unsafe { amt_gateway_new(relay.as_ptr(), 0, &mut handle) },
+            AmtResult::Ok
+        );
+        for handle_message in [amt_gateway_handle_query, amt_gateway_handle_data] {
+            // An empty message may have no address, as from `std::vector::data()`.
+            for (data, len, want) in [
+                ([4].as_ptr(), 1, AmtResult::DecodeError),
+                (ptr::null(), 0, AmtResult::NullPointer),
+            ] {
+                let mut out = AmtBuffer {
+                    data: ptr::dangling_mut(),
+                    len: 1,
+                    capacity: 1,
+                };
+                assert_eq!(unsafe { handle_message(handle, data, len, &mut out) }, want);
+                assert!(out.data.is_null(), "{want:?}");
+                assert_eq!((out.len, out.capacity), (0, 0));
+            }
+        }
         unsafe { amt_gateway_free(handle) };
     }
 }

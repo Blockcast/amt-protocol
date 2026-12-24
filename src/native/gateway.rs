@@ -19,6 +19,7 @@ use super::platform::NativePlatform;
 use crate::config::AmtConfig;
 use crate::driad::DriadRelayAddress;
 use crate::gateway::{GatewayState, GroupKey};
+use crate::messages::MessageType;
 use crate::subscription::{Event, SubscriptionManager};
 
 /// Public data event: one demultiplexed inner UDP packet.
@@ -72,10 +73,11 @@ pub struct AsyncAmtGateway {
     pub(crate) keepalives: Arc<AtomicU64>,
     /// When the latest of `keepalives` left the process.
     pub(crate) last_keepalive: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
-    /// Datagrams received from the relay over this tunnel's socket, all types.
-    /// Relay-originated, so non-zero is positive evidence the relay is still
-    /// talking to us; zero is NOT evidence of death, because an AMT relay owes
-    /// an idle established gateway no unprompted traffic.
+    /// Datagrams received from the relay over this tunnel's socket, all types,
+    /// and during discovery any sender's Relay Advertisement. Relay-originated
+    /// after the handshake, so an increase is positive evidence the relay is
+    /// still talking to us; no increase is NOT evidence of death, because an
+    /// AMT relay owes an idle established gateway no unprompted traffic.
     pub(crate) rx_datagrams: Arc<AtomicU64>,
 }
 
@@ -333,6 +335,7 @@ async fn run_task(
     _log_target: &'static str,
 ) {
     let platform = Arc::new(NativePlatform::new());
+    let discovery = SocketAddr::new(cfg.relay_address, cfg.relay_port);
     let mut mgr = SubscriptionManager::new(cfg, platform.clone());
     let mut buf = vec![0u8; recv_buf_bytes];
     let mut shutdown_ack: Option<oneshot::Sender<Result<()>>> = None;
@@ -354,6 +357,16 @@ async fn run_task(
 
             r = sock.recv_from(&mut buf) => {
                 match r {
+                    // An anycast relay sends its Advertisement from its own
+                    // address, so during discovery only the nonce decides.
+                    Ok((n, from))
+                        if !super::from_relay(from, discovery, mgr.relay_address())
+                            && !(mgr.state() == GatewayState::Discovering
+                                && buf[..n].first()
+                                    == Some(&(MessageType::RelayAdvertisement as u8))) =>
+                    {
+                        tracing::debug!(target: "amt", %from, "ignored: not from the relay in use");
+                    }
                     Ok((n, _)) => {
                         rx_datagrams.fetch_add(1, Ordering::Relaxed);
                         // A datagram that exactly fills the buffer was almost
@@ -381,10 +394,10 @@ async fn run_task(
                 }
             }
 
-            _ = tokio::time::sleep_until(next_wake) => {
-                let _ = mgr.tick(now_ms_local());
-            }
+            _ = tokio::time::sleep_until(next_wake) => {}
         }
+        // Every pass, not only on the timer: steady traffic never lets it fire.
+        let _ = mgr.tick(now_ms_local());
 
         // Drain events emitted this turn.
         while let Some(ev) = mgr.poll_event() {

@@ -276,6 +276,10 @@ impl<P: Platform> SubscriptionManager<P> {
 
     /// Feed a raw datagram (received on the AMT control socket) into the manager.
     /// Drives state transitions and produces output events.
+    ///
+    /// The caller owns the socket, so it also checks the sender: Membership
+    /// Queries and Multicast Data count only from the relay in use (RFC 7450
+    /// §5.2.3.5.4, §5.2.3.3).
     pub fn handle_datagram(&mut self, bytes: &[u8], now_ms: u64) -> Result<()> {
         let msg = match AmtMessage::decode(bytes) {
             Ok(m) => m,
