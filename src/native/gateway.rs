@@ -340,8 +340,8 @@ async fn run_task(
     let mut mgr = SubscriptionManager::new(cfg, platform.clone());
     let mut buf = vec![0u8; recv_buf_bytes];
     let mut shutdown_ack: Option<oneshot::Sender<Result<()>>> = None;
-    // Datagrams the sender check ignored since the manager last gave up: how
-    // many, and the latest sender.
+    // Datagrams the sender check ignored in this connection attempt: how many,
+    // and the latest sender.
     let mut ignored: Option<(u64, SocketAddr)> = None;
 
     loop {
@@ -356,6 +356,10 @@ async fn run_task(
 
             maybe_cmd = cmd_rx.recv() => {
                 let Some(cmd) = maybe_cmd else { break; };
+                // A subscribe while Idle starts a new connection attempt.
+                if matches!(cmd, Cmd::Subscribe { .. }) && mgr.state() == GatewayState::Idle {
+                    ignored = None;
+                }
                 handle_cmd(&mut mgr, cmd, now_ms_local(), &mut shutdown_ack);
             }
 
@@ -447,8 +451,9 @@ async fn run_task(
                     tracing::info!(target: "amt", "AMT tunnel up");
                 }
                 Event::Warning(e) => match (&e, ignored) {
-                    // The manager gives up once per connection attempt.
-                    (AmtError::QueryFailed | AmtError::DiscoveryFailed, Some((count, from))) => {
+                    // Once per connection attempt. Not on DiscoveryFailed: an
+                    // Advertisement passes the check from any sender.
+                    (AmtError::QueryFailed, Some((count, from))) => {
                         tracing::warn!(
                             target: "amt",
                             error = ?e,
@@ -457,7 +462,6 @@ async fn run_task(
                             "gave up after ignoring datagrams not from the relay in use; \
                              the relay likely answers from another address or port"
                         );
-                        ignored = None;
                     }
                     _ => tracing::warn!(target: "amt", error=?e, "subscription warning"),
                 },
