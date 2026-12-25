@@ -48,7 +48,14 @@ class AmtSessionTest {
             val listener = object : AmtSession.Listener {
                 override fun onPacket(ipPacket: ByteArray) {}
             }
-            AmtSession("127.0.0.1", listener, relayPort = relay.port, replyTimeoutMillis = 500).use { session ->
+            // The refresh timer also fires while the slow join waits.
+            AmtSession(
+                "127.0.0.1",
+                listener,
+                relayPort = relay.port,
+                replyTimeoutMillis = 500,
+                refreshIntervalMillis = 400,
+            ).use { session ->
                 session.open()
                 session.join(SsmChannel("203.0.113.9", "232.1.1.1"))
                 // Each Query now arrives after the retransmission of its Request.
