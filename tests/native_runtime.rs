@@ -4,7 +4,7 @@
 
 mod common;
 
-use amt_protocol::messages::AmtMessage;
+use amt_protocol::messages::{AmtMessage, MessageType};
 use amt_protocol::native::AsyncAmtGateway;
 use common::fake_relay::{synth_v4_udp, synth_v6_udp, FakeRelay};
 use std::net::SocketAddr;
@@ -690,13 +690,16 @@ async fn a_stray_datagram_is_not_blamed_for_another_give_up() {
         }
     };
 
+    // Shaped like a Query, so the sender check counts it.
+    let stray = [MessageType::MembershipQuery as u8, 0, 0, 0, 0, 0, 0, 0];
+
     gw.subscribe(group, source).await.unwrap();
     let (_, gateway) = from_gateway(&relay).await;
-    other.send_to(&[0; 8], gateway).await.unwrap();
+    other.send_to(&stray, gateway).await.unwrap();
     gave_up("DiscoveryFailed").await;
 
     // Another stray while Idle, then an attempt that Requests never answer.
-    other.send_to(&[0; 8], gateway).await.unwrap();
+    other.send_to(&stray, gateway).await.unwrap();
     tokio::time::sleep(Duration::from_millis(200)).await;
     // Drop the unanswered Discoveries still queued on the relay socket.
     let mut buf = [0u8; 2048];
@@ -706,15 +709,21 @@ async fn a_stray_datagram_is_not_blamed_for_another_give_up() {
     let serve = async {
         loop {
             let (n, gateway) = relay.recv_from(&mut buf).await.unwrap();
-            if let AmtMessage::RelayDiscovery { nonce } = AmtMessage::decode(&buf[..n]).unwrap() {
-                let advertisement = AmtMessage::RelayAdvertisement {
-                    nonce,
-                    relay_address: "127.0.0.1".parse().unwrap(),
-                };
-                relay
-                    .send_to(&advertisement.encode(), gateway)
-                    .await
-                    .unwrap();
+            match AmtMessage::decode(&buf[..n]).unwrap() {
+                AmtMessage::RelayDiscovery { nonce } => {
+                    let advertisement = AmtMessage::RelayAdvertisement {
+                        nonce,
+                        relay_address: "127.0.0.1".parse().unwrap(),
+                    };
+                    relay
+                        .send_to(&advertisement.encode(), gateway)
+                        .await
+                        .unwrap();
+                }
+                // Not a Query, so not the missing answer.
+                _ => {
+                    other.send_to(&[0; 8], gateway).await.unwrap();
+                }
             }
         }
     };

@@ -340,7 +340,7 @@ async fn run_task(
     let mut mgr = SubscriptionManager::new(cfg, platform.clone());
     let mut buf = vec![0u8; recv_buf_bytes];
     let mut shutdown_ack: Option<oneshot::Sender<Result<()>>> = None;
-    // Datagrams the sender check ignored in this connection attempt: how many,
+    // Queries the sender check ignored in this connection attempt: how many,
     // and the latest sender.
     let mut ignored: Option<(u64, SocketAddr)> = None;
 
@@ -373,7 +373,10 @@ async fn run_task(
                                 && buf[..n].first()
                                     == Some(&(MessageType::RelayAdvertisement as u8))) =>
                     {
-                        ignored = Some((ignored.map_or(0, |(count, _)| count) + 1, from));
+                        // Only a Query can be the answer a Request is waiting for.
+                        if buf[..n].first() == Some(&(MessageType::MembershipQuery as u8)) {
+                            ignored = Some((ignored.map_or(0, |(count, _)| count) + 1, from));
+                        }
                         // Never louder: any stranger can send these.
                         tracing::debug!(target: "amt", %from, "ignored: not from the relay in use");
                     }
@@ -459,7 +462,7 @@ async fn run_task(
                             error = ?e,
                             ignored = count,
                             last_from = %from,
-                            "gave up after ignoring datagrams not from the relay in use; \
+                            "gave up after ignoring Queries not from the relay in use; \
                              the relay likely answers from another address or port"
                         );
                     }
