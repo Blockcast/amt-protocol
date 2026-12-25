@@ -3,13 +3,9 @@
 //! Returns (src, group, src_port, dst_port, payload). Best-effort — caller
 //! treats parse failure as a `Warning(MalformedInner)` event, not fatal.
 //!
-//! **Deliberate limitation**: IPv6 packets with extension headers
-//! (Hop-by-Hop, Routing, Fragment, ESP, AH, Destination Options) are NOT
-//! decoded. Only IPv6 packets whose `Next Header` is directly UDP (17)
-//! are accepted; anything else returns `MalformedInner`. AMT data from
-//! a relay rarely carries extension headers in practice, and walking them
-//! is a separate ~80 LOC concern. If real traffic needs them, lift this
-//! limitation in a follow-up.
+//! **Deliberate limitation**: of the IPv6 extension headers only Fragment is
+//! walked. A packet with Hop-by-Hop, Routing, ESP, AH or Destination Options
+//! returns `MalformedInner`.
 
 use crate::error::{AmtError, Result};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -23,65 +19,79 @@ pub struct InnerPacket<'a> {
     pub payload: &'a [u8],
 }
 
-const IP_PROTOCOL_UDP: u8 = 17;
-const IPV6_NEXT_UDP: u8 = 17;
+pub(crate) const IP_PROTOCOL_UDP: u8 = 17;
+const IPV6_NEXT_FRAGMENT: u8 = 44;
 
+/// One inner IP packet: who it is from and to, and what it carries.
+pub(crate) struct IpPacket<'a> {
+    pub src: IpAddr,
+    pub dst: IpAddr,
+    /// Upper-layer protocol; unknown for a non-first IPv6 fragment.
+    pub protocol: Option<u8>,
+    /// `None` for a whole datagram, including an IPv6 atomic fragment (RFC 6946).
+    pub fragment: Option<Fragment>,
+    pub payload: &'a [u8],
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Fragment {
+    pub id: u32,
+    pub offset: usize,
+    pub more: bool,
+}
+
+/// Parse an inner packet that is one whole datagram; a fragment is an error.
 pub fn parse_inner(bytes: &[u8]) -> Result<InnerPacket<'_>> {
-    if bytes.is_empty() {
+    let ip = parse_ip(bytes)?;
+    if ip.fragment.is_some() || ip.protocol != Some(IP_PROTOCOL_UDP) {
         return Err(AmtError::MalformedInner);
     }
-    let version = bytes[0] >> 4;
-    match version {
-        4 => parse_ipv4(bytes),
-        6 => parse_ipv6(bytes),
+    parse_udp(ip.src, ip.dst, ip.payload)
+}
+
+pub(crate) fn parse_ip(bytes: &[u8]) -> Result<IpPacket<'_>> {
+    match bytes.first().map(|b| b >> 4) {
+        Some(4) => parse_ipv4(bytes),
+        Some(6) => parse_ipv6(bytes),
         _ => Err(AmtError::MalformedInner),
     }
 }
 
-fn parse_ipv4(bytes: &[u8]) -> Result<InnerPacket<'_>> {
+fn parse_ipv4(bytes: &[u8]) -> Result<IpPacket<'_>> {
     if bytes.len() < 20 {
         return Err(AmtError::MalformedInner);
     }
     let ihl = (bytes[0] & 0x0F) as usize * 4;
-    if ihl < 20 {
-        return Err(AmtError::MalformedInner);
-    }
     // IP total length is authoritative; trailing bytes are not part of this datagram.
     let total_len = u16::from_be_bytes([bytes[2], bytes[3]]) as usize;
-    if total_len < ihl + 8 || bytes.len() < total_len {
+    if ihl < 20 || total_len < ihl || bytes.len() < total_len || bytes[9] != IP_PROTOCOL_UDP {
         return Err(AmtError::MalformedInner);
     }
-    if bytes[9] != IP_PROTOCOL_UDP {
-        return Err(AmtError::MalformedInner);
-    }
+    let field = u16::from_be_bytes([bytes[6], bytes[7]]);
+    let more = field & 0x2000 != 0;
+    let offset = usize::from(field & 0x1fff) * 8;
     let src = Ipv4Addr::new(bytes[12], bytes[13], bytes[14], bytes[15]);
     let dst = Ipv4Addr::new(bytes[16], bytes[17], bytes[18], bytes[19]);
-    let udp = &bytes[ihl..total_len]; // trimmed to declared IP boundary
-    let src_port = u16::from_be_bytes([udp[0], udp[1]]);
-    let dst_port = u16::from_be_bytes([udp[2], udp[3]]);
-    let udp_len = u16::from_be_bytes([udp[4], udp[5]]) as usize;
-    if udp_len < 8 || udp.len() < udp_len {
-        return Err(AmtError::MalformedInner);
-    }
-    Ok(InnerPacket {
+    Ok(IpPacket {
         src: IpAddr::V4(src),
         dst: IpAddr::V4(dst),
-        src_port,
-        dst_port,
-        payload: &udp[8..udp_len],
+        protocol: Some(IP_PROTOCOL_UDP),
+        fragment: (more || offset != 0).then(|| Fragment {
+            id: u32::from(u16::from_be_bytes([bytes[4], bytes[5]])),
+            offset,
+            more,
+        }),
+        payload: &bytes[ihl..total_len],
     })
 }
 
-fn parse_ipv6(bytes: &[u8]) -> Result<InnerPacket<'_>> {
-    if bytes.len() < 40 + 8 {
+fn parse_ipv6(bytes: &[u8]) -> Result<IpPacket<'_>> {
+    if bytes.len() < 40 {
         return Err(AmtError::MalformedInner);
     }
     // IPv6 payload length is authoritative; field excludes the 40-byte fixed header.
     let payload_len = u16::from_be_bytes([bytes[4], bytes[5]]) as usize;
-    if payload_len < 8 || bytes.len() < 40 + payload_len {
-        return Err(AmtError::MalformedInner);
-    }
-    if bytes[6] != IPV6_NEXT_UDP {
+    if bytes.len() < 40 + payload_len {
         return Err(AmtError::MalformedInner);
     }
     let src_octets: [u8; 16] = bytes[8..24]
@@ -90,18 +100,47 @@ fn parse_ipv6(bytes: &[u8]) -> Result<InnerPacket<'_>> {
     let dst_octets: [u8; 16] = bytes[24..40]
         .try_into()
         .map_err(|_| AmtError::MalformedInner)?;
-    let udp = &bytes[40..40 + payload_len]; // trimmed to declared IPv6 boundary
-    let src_port = u16::from_be_bytes([udp[0], udp[1]]);
-    let dst_port = u16::from_be_bytes([udp[2], udp[3]]);
+    let mut ip = IpPacket {
+        src: IpAddr::V6(Ipv6Addr::from(src_octets)),
+        dst: IpAddr::V6(Ipv6Addr::from(dst_octets)),
+        protocol: Some(bytes[6]),
+        fragment: None,
+        payload: &bytes[40..40 + payload_len], // trimmed to declared IPv6 boundary
+    };
+    if bytes[6] == IPV6_NEXT_FRAGMENT {
+        if payload_len < 8 {
+            return Err(AmtError::MalformedInner);
+        }
+        let field = u16::from_be_bytes([bytes[42], bytes[43]]);
+        let more = field & 1 != 0;
+        let offset = usize::from(field & 0xfff8);
+        // Only the offset-0 fragment's Next Header names the fragmentable part
+        // (RFC 8200 §4.5).
+        ip.protocol = (offset == 0).then_some(bytes[40]);
+        ip.fragment = (more || offset != 0).then(|| Fragment {
+            id: u32::from_be_bytes([bytes[44], bytes[45], bytes[46], bytes[47]]),
+            offset,
+            more,
+        });
+        ip.payload = &bytes[48..40 + payload_len];
+    }
+    Ok(ip)
+}
+
+/// Parse a whole UDP datagram carried between `src` and `dst`.
+pub(crate) fn parse_udp(src: IpAddr, dst: IpAddr, udp: &[u8]) -> Result<InnerPacket<'_>> {
+    if udp.len() < 8 {
+        return Err(AmtError::MalformedInner);
+    }
     let udp_len = u16::from_be_bytes([udp[4], udp[5]]) as usize;
     if udp_len < 8 || udp.len() < udp_len {
         return Err(AmtError::MalformedInner);
     }
     Ok(InnerPacket {
-        src: IpAddr::V6(Ipv6Addr::from(src_octets)),
-        dst: IpAddr::V6(Ipv6Addr::from(dst_octets)),
-        src_port,
-        dst_port,
+        src,
+        dst,
+        src_port: u16::from_be_bytes([udp[0], udp[1]]),
+        dst_port: u16::from_be_bytes([udp[2], udp[3]]),
         payload: &udp[8..udp_len],
     })
 }
