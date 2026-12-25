@@ -64,7 +64,8 @@ impl Reassembler {
         let end = offset + ip.payload.len();
         // Malformed on its own: never let it start a reassembly or evict one.
         // Every fragment but the last carries a multiple of 8 bytes.
-        if ip.payload.is_empty() || (more && !ip.payload.len().is_multiple_of(8)) || end > MAX_BYTES {
+        if ip.payload.is_empty() || (more && !ip.payload.len().is_multiple_of(8)) || end > MAX_BYTES
+        {
             if let Some(i) = found {
                 self.entries.remove(i);
             }
