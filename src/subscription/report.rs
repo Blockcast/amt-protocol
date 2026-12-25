@@ -18,6 +18,7 @@ use crate::error::{AmtError, Result};
 use crate::gateway::GroupKey;
 use crate::igmp::{IgmpRecord, IgmpV3Report, RecordType as IgmpRecordType};
 use crate::mld::{MldRecord, MldV2Report};
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// Canonical IPv4 destination for IGMPv3 Reports per RFC 3376 §4.2.
@@ -25,28 +26,64 @@ const IGMPV3_REPORTS_GROUP: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 22);
 /// Canonical IPv6 destination for MLDv2 Reports per RFC 3810 §5.2.14.
 const MLDV2_REPORTS_GROUP: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0x16);
 
-/// Build a current-state IGMPv3 report covering all v4 (S,G) entries in `keys`.
-/// Used at handshake completion (response to MembershipQuery) and keep-alive.
+/// Each group's filter across `keys`: `None` is any-source, else its sources.
+fn by_group<'a, I: IntoIterator<Item = &'a GroupKey>>(
+    keys: I,
+) -> BTreeMap<IpAddr, Option<BTreeSet<IpAddr>>> {
+    let mut groups = BTreeMap::new();
+    for k in keys {
+        let filter = groups
+            .entry(k.group)
+            .or_insert_with(|| Some(BTreeSet::new()));
+        match k.source {
+            None => *filter = None,
+            Some(source) => {
+                if let Some(sources) = filter {
+                    sources.insert(source);
+                }
+            }
+        }
+    }
+    groups
+}
+
+fn v4_sources<'a>(sources: impl IntoIterator<Item = &'a IpAddr>) -> Result<Vec<Ipv4Addr>> {
+    sources
+        .into_iter()
+        .map(|s| match s {
+            IpAddr::V4(s) => Ok(*s),
+            IpAddr::V6(_) => Err(AmtError::FamilyMismatch),
+        })
+        .collect()
+}
+
+fn v6_sources<'a>(sources: impl IntoIterator<Item = &'a IpAddr>) -> Result<Vec<Ipv6Addr>> {
+    sources
+        .into_iter()
+        .map(|s| match s {
+            IpAddr::V6(s) => Ok(*s),
+            IpAddr::V4(_) => Err(AmtError::FamilyMismatch),
+        })
+        .collect()
+}
+
+/// Build a current-state IGMPv3 report covering all v4 (S,G) entries in `keys`,
+/// one record per group. Used at handshake completion (response to
+/// MembershipQuery) and keep-alive.
 pub fn build_current_state_v4<'a, I: IntoIterator<Item = &'a GroupKey>>(
     keys: I,
 ) -> Result<Vec<u8>> {
     let mut report = IgmpV3Report::new();
-    let mut any = false;
-    for k in keys {
-        match (k.group, k.source) {
-            (IpAddr::V4(g), Some(IpAddr::V4(s))) => {
-                report.add_record(IgmpRecord::ssm_join(g, s));
-                any = true;
+    for (group, sources) in by_group(keys) {
+        let IpAddr::V4(g) = group else {
+            return Err(AmtError::FamilyMismatch);
+        };
+        report.add_record(match sources {
+            Some(sources) => {
+                IgmpRecord::new(IgmpRecordType::ModeIsInclude, g, v4_sources(&sources)?)
             }
-            (IpAddr::V4(g), None) => {
-                report.add_record(IgmpRecord::asm_join(g));
-                any = true;
-            }
-            _ => return Err(AmtError::FamilyMismatch),
-        }
-    }
-    if !any {
-        // An empty current-state report is well-formed but rare; return zero records.
+            None => IgmpRecord::asm_join(g),
+        });
     }
     // Wrap in IPv4+RouterAlert envelope so the relay's ip_mc_check_igmp
     // accepts the inner. Source=0.0.0.0 is RFC-3376-canonical for hosts
@@ -59,19 +96,44 @@ pub fn build_current_state_v4<'a, I: IntoIterator<Item = &'a GroupKey>>(
 pub fn build_current_state_v6<'a, I: IntoIterator<Item = &'a GroupKey>>(
     keys: I,
 ) -> Result<Vec<u8>> {
+    use crate::mld::RecordType as MldRecordType;
     let mut report = MldV2Report::new();
-    for k in keys {
-        match (k.group, k.source) {
-            (IpAddr::V6(g), Some(IpAddr::V6(s))) => {
-                report.add_record(MldRecord::ssm_join(g, s));
-            }
-            (IpAddr::V6(g), None) => {
-                report.add_record(MldRecord::asm_join(g));
-            }
-            _ => return Err(AmtError::FamilyMismatch),
-        }
+    for (group, sources) in by_group(keys) {
+        let IpAddr::V6(g) = group else {
+            return Err(AmtError::FamilyMismatch);
+        };
+        report.add_record(match sources {
+            Some(sources) => MldRecord::new(MldRecordType::ModeIsInclude, g, v6_sources(&sources)?),
+            None => MldRecord::asm_join(g),
+        });
     }
     Ok(report.encode_with_ip(Ipv6Addr::UNSPECIFIED, MLDV2_REPORTS_GROUP))
+}
+
+/// Build a CHANGE_TO_INCLUDE record: `group` left any-source mode and stays
+/// joined to `sources` only.
+pub(crate) fn build_to_include(group: IpAddr, sources: &[IpAddr]) -> Result<Vec<u8>> {
+    use crate::mld::RecordType as MldRecordType;
+    Ok(match group {
+        IpAddr::V4(g) => {
+            let mut report = IgmpV3Report::new();
+            report.add_record(IgmpRecord::new(
+                IgmpRecordType::ChangeToIncludeMode,
+                g,
+                v4_sources(sources)?,
+            ));
+            report.encode_with_ip(Ipv4Addr::UNSPECIFIED, IGMPV3_REPORTS_GROUP)
+        }
+        IpAddr::V6(g) => {
+            let mut report = MldV2Report::new();
+            report.add_record(MldRecord::new(
+                MldRecordType::ChangeToIncludeMode,
+                g,
+                v6_sources(sources)?,
+            ));
+            report.encode_with_ip(Ipv6Addr::UNSPECIFIED, MLDV2_REPORTS_GROUP)
+        }
+    })
 }
 
 /// Build an incremental IGMPv3 record for one new (S,G) join in Active state.
