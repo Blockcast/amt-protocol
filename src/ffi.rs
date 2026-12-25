@@ -368,6 +368,9 @@ pub unsafe extern "C" fn amt_gateway_handle_advertisement(
 
 /// Request membership
 ///
+/// Every call mints a new nonce and a Query answering an earlier one is refused,
+/// so retransmit by resending the returned bytes.
+///
 /// # Arguments
 /// - `handle`: Gateway handle
 /// - `p_flag`: Prefer native multicast flag

@@ -89,6 +89,8 @@ class AmtSession @JvmOverloads constructor(
     private var discovered = false
     private var updatesSent = 0L
     private var lastRefreshAt = 0L
+    /** [join] calls waiting for a Query: no refresh may supersede their Request. */
+    private var joining = 0
     private val channels = LinkedHashSet<SsmChannel>()
 
     /** Datagrams the gateway refused since [open]: stale nonce, malformed, or wrong state. Diagnostics only. */
@@ -172,22 +174,29 @@ class AmtSession @JvmOverloads constructor(
         val before = lock.withLock {
             if (gateway == null) throw AmtException(AmtError.INVALID_STATE, "session is not open")
             channels += channel
+            joining++
             updatesSent
         }
+        // Built once and retransmitted as is: a new Request has a new nonce, so the
+        // Query answering an earlier attempt would be refused.
+        var request: ByteArray? = null
         try {
             exchange(
                 what = "membership for $channel",
                 send = { gw ->
-                    // Bootstrap retransmit: a Request from REQUESTING is refused, so start over.
-                    // From ACTIVE the Request reuses the tunnel nonce and needs no reset.
-                    if (gw.state == AmtGateway.State.REQUESTING) gw.reset()
-                    gw.requestMembership()
+                    request ?: run {
+                        // A Request from REQUESTING is refused, so start over.
+                        if (gw.state == AmtGateway.State.REQUESTING) gw.reset()
+                        gw.requestMembership().also { request = it }
+                    }
                 },
                 done = { updatesSent > before },
             )
         } catch (e: Exception) {
             lock.withLock { channels -= channel }
             throw e
+        } finally {
+            lock.withLock { joining-- }
         }
     }
 
@@ -332,14 +341,13 @@ class AmtSession @JvmOverloads constructor(
     }
 
     /**
-     * Refresh the tunnel when due (section 5.2.3.4.3). Caller holds [lock]. A Request from
-     * ACTIVE reuses the tunnel nonce; the Query it draws is answered in [dispatch]. A lost
-     * refresh is retried one interval later, so the interval must be a fraction of the
-     * relay's membership timer.
+     * Refresh the tunnel when due (section 5.2.3.4.3). Caller holds [lock]. The Query the
+     * Request draws is answered in [dispatch]. A lost refresh is retried one interval
+     * later, so the interval must be a fraction of the relay's membership timer.
      */
     private fun tick() {
         val gw = gateway ?: return
-        if (channels.isEmpty() || gw.state != AmtGateway.State.ACTIVE) return
+        if (joining > 0 || channels.isEmpty() || gw.state != AmtGateway.State.ACTIVE) return
         if (System.nanoTime() - lastRefreshAt < refreshNanos) return
         lastRefreshAt = System.nanoTime()
         sendToRelay(gw.requestMembership())

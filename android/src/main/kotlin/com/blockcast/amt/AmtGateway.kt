@@ -143,7 +143,10 @@ class AmtGateway private constructor(private var handle: Long) : AutoCloseable {
      * Encode a Request (section 5.1.3).
      *
      * Allowed in [State.IDLE] once a relay is known (bootstrap: moves to [State.REQUESTING])
-     * and in [State.ACTIVE] (keepalive: stays active and reuses the tunnel nonce).
+     * and in [State.ACTIVE] (keepalive: stays active).
+     *
+     * Every call mints a new nonce and a Query answering an earlier one is refused, so
+     * retransmit by resending the returned bytes.
      *
      * @param mldQuery the P flag (section 5.1.3.3): false asks the relay for an IGMPv3
      *   General Query, true for an MLDv2 one. Joins built by [IgmpSsm] are IPv4, so leave
