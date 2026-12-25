@@ -651,6 +651,12 @@ impl<P: Platform> SubscriptionManager<P> {
         Ok(())
     }
 
+    /// A leave retransmission is still owed. It only goes out while Active.
+    #[cfg(feature = "native")]
+    pub(crate) fn owes_leave(&self) -> bool {
+        !self.leave_retransmissions.is_empty()
+    }
+
     /// Queue the Update that leaves `key`, built from the groups still joined.
     /// `false`: there is nothing to leave.
     fn transmit_leave(&mut self, key: &GroupKey) -> Result<bool> {
@@ -849,6 +855,7 @@ impl<P: Platform> SubscriptionManager<P> {
     /// A pending leave retransmission is dropped, as the IWA gateway drops it on
     /// destroy: the Teardown ends every membership of the tunnel. Against a
     /// relay without Teardown support the first leave is then the only one.
+    /// `AsyncAmtGateway::shutdown` therefore waits for it before calling this.
     pub fn shutdown(&mut self, _now_ms: u64) -> Result<()> {
         self.shutting_down = true;
         if self.inner.state() == GatewayState::Active {

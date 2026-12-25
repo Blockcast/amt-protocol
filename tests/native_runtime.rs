@@ -551,3 +551,34 @@ async fn keepalive_requests_continue_under_steady_traffic() {
         assert!(matches!(message, AmtMessage::Request { .. }), "{message:?}");
     }
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn shutdown_sends_the_owed_leave_even_if_its_future_is_dropped() {
+    let relay = FakeRelay::bind("v4").await;
+    let inner = synth_v4_udp([10, 0, 0, 1], [232, 0, 0, 1], 5004, 5005, b"x");
+    relay.spawn(inner);
+    let gw = AsyncAmtGateway::builder(relay.addr.ip())
+        .relay_port(relay.addr.port())
+        .build()
+        .await
+        .expect("build gateway");
+    let group = "232.0.0.1".parse().unwrap();
+    let source = Some("10.0.0.1".parse().unwrap());
+    let mut data_rx = gw.subscribe_data();
+    gw.subscribe(group, source).await.expect("subscribe");
+    tokio::time::timeout(Duration::from_secs(5), data_rx.recv())
+        .await
+        .expect("timed out waiting for DataEvent")
+        .expect("broadcast closed");
+    gw.unsubscribe(group, source).await.expect("unsubscribe");
+
+    tokio::time::timeout(Duration::ZERO, gw.shutdown())
+        .await
+        .expect_err("shutdown waits for the leave retransmission");
+    await_authenticated_teardown(&relay).await;
+
+    // The join, the leave and its retransmission, then the Teardown.
+    let types = relay.captured.lock().await.message_types.clone();
+    assert_eq!(types.iter().filter(|&&t| t == 5).count(), 3, "{types:?}");
+    assert_eq!(types.last(), Some(&7), "{types:?}");
+}
