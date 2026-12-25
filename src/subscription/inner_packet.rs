@@ -127,6 +127,38 @@ fn parse_ipv6(bytes: &[u8]) -> Result<IpPacket<'_>> {
     Ok(ip)
 }
 
+/// RFC 768 / RFC 8200 §8.1 checksum. Zero means "none" over IPv4 and is invalid
+/// over IPv6. A bad length passes here and is rejected by [`parse_udp`].
+pub(crate) fn udp_checksum_ok(src: IpAddr, dst: IpAddr, udp: &[u8]) -> bool {
+    let Some(udp) = udp
+        .get(4..6)
+        .and_then(|b| udp.get(..usize::from(u16::from_be_bytes([b[0], b[1]]))))
+        .filter(|udp| udp.len() >= 8)
+    else {
+        return true;
+    };
+    if udp[6..8] == [0, 0] {
+        return src.is_ipv4();
+    }
+    fn words(bytes: &[u8]) -> u64 {
+        bytes
+            .chunks(2)
+            .map(|w| u64::from(u16::from_be_bytes([w[0], *w.get(1).unwrap_or(&0)])))
+            .sum()
+    }
+    let address = |ip: IpAddr| match ip {
+        IpAddr::V4(a) => words(&a.octets()),
+        IpAddr::V6(a) => words(&a.octets()),
+    };
+    // Pseudo-header: addresses, protocol, UDP length.
+    let mut sum =
+        address(src) + address(dst) + u64::from(IP_PROTOCOL_UDP) + udp.len() as u64 + words(udp);
+    while sum > 0xffff {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    sum == 0xffff
+}
+
 /// Parse a whole UDP datagram carried between `src` and `dst`.
 pub(crate) fn parse_udp(src: IpAddr, dst: IpAddr, udp: &[u8]) -> Result<InnerPacket<'_>> {
     if udp.len() < 8 {

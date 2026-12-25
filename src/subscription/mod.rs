@@ -12,6 +12,7 @@ pub mod report;
 
 mod query;
 mod reassembly;
+pub use reassembly::ReassemblyStats;
 
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
@@ -153,6 +154,11 @@ impl<P: Platform> SubscriptionManager<P> {
     /// Running totals of Multicast Data the (S,G) filter dropped.
     pub fn filter_drops(&self) -> FilterDrops {
         self.filter_drops
+    }
+
+    /// Running totals of inner-fragment reassembly and its discards.
+    pub fn reassembly_stats(&self) -> ReassemblyStats {
+        self.reassembly.stats
     }
 
     pub fn poll_event(&mut self) -> Option<Event> {
@@ -2637,6 +2643,16 @@ mod tests {
         d
     }
 
+    fn udp_summed(payload: &[u8], checksum: u16) -> Vec<u8> {
+        let mut d = udp(payload);
+        d[6..8].copy_from_slice(&checksum.to_be_bytes());
+        d
+    }
+
+    /// Checksums of `udp(&body())`, computed outside this crate.
+    const SUM4: u16 = 0x4a2d;
+    const SUM6: u16 = 0xfd02;
+
     /// One IPv4 fragment of `whole[from..to]`, 10.0.0.1 -> 232.0.0.1.
     fn frag4(id: u16, whole: &[u8], from: usize, to: usize) -> Vec<u8> {
         let mut p = vec![0x45, 0];
@@ -2688,6 +2704,18 @@ mod tests {
         m
     }
 
+    fn joined6() -> SubscriptionManager<TestPlatform> {
+        let cfg = AmtConfig::new("2001:db8::96".parse::<IpAddr>().unwrap(), Some(2268));
+        let mut m = SubscriptionManager::new(cfg, Arc::new(TestPlatform::new()));
+        drive_to_active_querying(
+            &mut m,
+            ssm("ff3e::1234", "2001:db8::1"),
+            Some(relay_observed_gateway()),
+            query::fixtures::mldv2_general_query(2),
+        );
+        m
+    }
+
     fn body() -> Vec<u8> {
         (0..100u8).collect()
     }
@@ -2704,20 +2732,68 @@ mod tests {
 
     #[test]
     fn ipv6_fragments_reassemble_and_an_atomic_fragment_is_delivered_alone() {
-        let whole = udp(&body());
-        let cfg = AmtConfig::new("2001:db8::96".parse::<IpAddr>().unwrap(), Some(2268));
-        let mut m = SubscriptionManager::new(cfg, Arc::new(TestPlatform::new()));
-        drive_to_active_querying(
-            &mut m,
-            ssm("ff3e::1234", "2001:db8::1"),
-            Some(relay_observed_gateway()),
-            query::fixtures::mldv2_general_query(2),
-        );
+        let whole = udp_summed(&body(), SUM6);
+        let mut m = joined6();
         assert!(feed(&mut m, frag6(7, &whole, 48, whole.len()), 1300).is_empty());
         assert_eq!(feed(&mut m, frag6(7, &whole, 0, 48), 1301), vec![body()]);
         assert_eq!(
             feed(&mut m, frag6(8, &whole, 0, whole.len()), 1302),
             vec![body()]
+        );
+    }
+
+    #[test]
+    fn a_reassembled_datagram_must_pass_its_checksum() {
+        let whole = udp_summed(&body(), SUM4);
+        let other = udp_summed(&[0xAA; 100], SUM4);
+        let mut m = joined();
+        feed(&mut m, frag4(1, &whole, 0, 40), 1300);
+        assert_eq!(
+            feed(&mut m, frag4(1, &whole, 40, whole.len()), 1301),
+            vec![body()]
+        );
+        // Two datagrams spliced under one reused ID.
+        feed(&mut m, frag4(2, &whole, 0, 40), 1302);
+        assert!(feed(&mut m, frag4(2, &other, 40, other.len()), 1303).is_empty());
+        // Odd length: the last byte is padded.
+        let odd = udp_summed(&body()[..99], 0x4a92);
+        feed(&mut m, frag4(3, &odd, 0, 40), 1304);
+        assert_eq!(
+            feed(&mut m, frag4(3, &odd, 40, odd.len()), 1305),
+            vec![body()[..99].to_vec()]
+        );
+        assert_eq!(m.reassembly_stats().bad_checksum, 1);
+    }
+
+    #[test]
+    fn a_reassembled_ipv6_datagram_requires_a_checksum() {
+        let whole = udp(&body());
+        let mut m = joined6();
+        feed(&mut m, frag6(7, &whole, 0, 48), 1300);
+        assert!(feed(&mut m, frag6(7, &whole, 48, whole.len()), 1301).is_empty());
+        assert_eq!(m.reassembly_stats().bad_checksum, 1);
+    }
+
+    #[test]
+    fn reassembly_discards_are_counted() {
+        let whole = udp(&body());
+        let mut m = joined();
+        // Overlap: the held fragment and the new one.
+        feed(&mut m, frag4(1, &whole, 0, 40), 1300);
+        feed(&mut m, frag4(1, &whole, 32, 80), 1301);
+        // Expiry, noticed when the next fragment arrives.
+        feed(&mut m, frag4(2, &whole, 0, 40), 1302);
+        feed(&mut m, frag4(3, &whole, 0, 40), 4000);
+        feed(&mut m, frag4(3, &whole, 40, whole.len()), 4001);
+        assert_eq!(
+            m.reassembly_stats(),
+            ReassemblyStats {
+                fragments_received: 5,
+                datagrams_reassembled: 1,
+                reassemblies_timed_out: 1,
+                fragments_dropped: 2,
+                bad_checksum: 0,
+            }
         );
     }
 

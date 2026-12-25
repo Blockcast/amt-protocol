@@ -848,6 +848,25 @@ impl JsSubscriptionManager {
         self.inner.shutdown(0).map_err(amt_err)
     }
 
+    /// Running totals of inner-fragment reassembly, as a plain object:
+    /// `fragmentsReceived`, `datagramsReassembled`, `reassembliesTimedOut`,
+    /// `fragmentsDropped`, `badChecksum`.
+    #[wasm_bindgen(getter, js_name = reassemblyStats)]
+    pub fn reassembly_stats(&self) -> js_sys::Object {
+        let s = self.inner.reassembly_stats();
+        let out = js_sys::Object::new();
+        for (key, value) in [
+            ("fragmentsReceived", s.fragments_received),
+            ("datagramsReassembled", s.datagrams_reassembled),
+            ("reassembliesTimedOut", s.reassemblies_timed_out),
+            ("fragmentsDropped", s.fragments_dropped),
+            ("badChecksum", s.bad_checksum),
+        ] {
+            set(&out, key, (value as f64).into());
+        }
+        out
+    }
+
     /// Take every queued event, oldest first. Each is a plain object with a
     /// `type` of `transmit` (`dst`, `port`, `payload`, `keepalive`), `data`
     /// (`src`, `group`, `srcPort`, `dstPort`, `payload`), `handshakeComplete`
@@ -1194,6 +1213,21 @@ mod js_shape_tests {
         assert!(m
             .subscribe("232.0.0.2", Some("10.0.0.1".into()), 2100.0)
             .is_err());
+    }
+
+    #[wasm_bindgen_test]
+    fn reassembly_stats_is_a_plain_object() {
+        let m = JsSubscriptionManager::new("192.0.2.1", None, None).unwrap();
+        let stats: JsValue = m.reassembly_stats().into();
+        for key in [
+            "fragmentsReceived",
+            "datagramsReassembled",
+            "reassembliesTimedOut",
+            "fragmentsDropped",
+            "badChecksum",
+        ] {
+            assert_eq!(get(&stats, key).as_f64(), Some(0.0), "{key}");
+        }
     }
 
     #[wasm_bindgen_test]

@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 use std::net::IpAddr;
 
-use crate::subscription::inner_packet::{Fragment, IpPacket};
+use crate::subscription::inner_packet::{self, Fragment, IpPacket};
 
 /// Concurrent reassemblies; the oldest is evicted past this.
 const MAX_REASSEMBLIES: usize = 64;
@@ -34,16 +34,34 @@ struct Entry {
     protocol: Option<u8>,
 }
 
+/// Running totals of inner-fragment handling; a discard emits no event.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReassemblyStats {
+    pub fragments_received: u64,
+    pub datagrams_reassembled: u64,
+    /// Incomplete datagrams expired. Counted when a later fragment arrives.
+    pub reassemblies_timed_out: u64,
+    /// Fragments discarded for malformation, overlap or inconsistency (with
+    /// their whole datagram) or a reassembly bound.
+    pub fragments_dropped: u64,
+    /// Complete datagrams discarded for a wrong UDP checksum.
+    pub bad_checksum: u64,
+}
+
 /// Incomplete datagrams, in start order.
 #[derive(Default)]
 pub(crate) struct Reassembler {
     entries: VecDeque<Entry>,
+    pub(crate) stats: ReassemblyStats,
 }
 
 impl Reassembler {
     /// Add one fragment; returns the upper-layer protocol and payload once the
     /// datagram is complete. An overlapping or inconsistent fragment discards
     /// the whole datagram; an exact duplicate is ignored.
+    ///
+    /// A reassembled UDP datagram must pass its checksum: a reused ID can
+    /// splice two datagrams, and callers never see the UDP header.
     pub(crate) fn push(
         &mut self,
         ip: &IpPacket<'_>,
@@ -56,7 +74,9 @@ impl Reassembler {
             .is_some_and(|e| now_ms.saturating_sub(e.started_at_ms) >= TIMEOUT_MS)
         {
             self.entries.pop_front();
+            self.stats.reassemblies_timed_out += 1;
         }
+        self.stats.fragments_received += 1;
 
         let key = (ip.src, ip.dst, fragment.id);
         let found = self.entries.iter().position(|e| e.key == key);
@@ -66,14 +86,14 @@ impl Reassembler {
         // Every fragment but the last carries a multiple of 8 bytes.
         if ip.payload.is_empty() || (more && !ip.payload.len().is_multiple_of(8)) || end > MAX_BYTES
         {
-            if let Some(i) = found {
-                self.entries.remove(i);
-            }
+            let held = found.and_then(|i| self.entries.remove(i));
+            self.stats.fragments_dropped += held.map_or(0, |e| e.parts.len() as u64) + 1;
             return None;
         }
         let i = found.unwrap_or_else(|| {
             if self.entries.len() >= MAX_REASSEMBLIES {
-                self.entries.pop_front();
+                let oldest = self.entries.pop_front();
+                self.stats.fragments_dropped += oldest.map_or(0, |e| e.parts.len() as u64);
             }
             self.entries.push_back(Entry {
                 key,
@@ -108,6 +128,7 @@ impl Reassembler {
             .iter()
             .any(|p| offset < p.offset + p.bytes.len() && p.offset < end);
         if entry.parts.len() >= MAX_FRAGMENTS || past_the_end || overlaps {
+            self.stats.fragments_dropped += entry.parts.len() as u64 + 1;
             self.entries.remove(i);
             return None;
         }
@@ -131,6 +152,14 @@ impl Reassembler {
         for p in entry.parts {
             datagram[p.offset..p.offset + p.bytes.len()].copy_from_slice(&p.bytes);
         }
-        Some((entry.protocol?, datagram))
+        let protocol = entry.protocol?;
+        if protocol == inner_packet::IP_PROTOCOL_UDP
+            && !inner_packet::udp_checksum_ok(ip.src, ip.dst, &datagram)
+        {
+            self.stats.bad_checksum += 1;
+            return None;
+        }
+        self.stats.datagrams_reassembled += 1;
+        Some((protocol, datagram))
     }
 }
