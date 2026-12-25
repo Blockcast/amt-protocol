@@ -971,10 +971,15 @@ mod tests {
         let report = [0x22];
         call(|out| unsafe { amt_gateway_send_update(handle, report.as_ptr(), report.len(), out) });
 
-        call(|out| unsafe { amt_gateway_request_membership(handle, false, out) });
+        let request = call(|out| unsafe { amt_gateway_request_membership(handle, false, out) })
+            .expect("a keepalive Request");
+        let moved_nonce = match AmtMessage::decode(&request).unwrap() {
+            AmtMessage::Request { request_nonce, .. } => request_nonce,
+            other => panic!("Expected Request, got {other:?}"),
+        };
         let moved =
             GatewayAddress::from("203.0.113.9:40002".parse::<std::net::SocketAddr>().unwrap());
-        let moved_query = query(nonce, [6, 5, 4, 3, 2, 1], moved);
+        let moved_query = query(moved_nonce, [6, 5, 4, 3, 2, 1], moved);
         call(|out| unsafe {
             amt_gateway_handle_query(handle, moved_query.as_ptr(), moved_query.len(), out)
         });

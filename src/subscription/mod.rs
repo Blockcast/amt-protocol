@@ -1900,7 +1900,7 @@ mod tests {
     #[test]
     fn query_timer_sends_a_request_each_period_and_updates_carry_the_newest_mac() {
         let mut m = mgr();
-        let nonce = drive_to_active(&mut m, ssm("232.0.0.1", "10.0.0.1"));
+        let mut nonce = drive_to_active(&mut m, ssm("232.0.0.1", "10.0.0.1"));
         let ka_ms = (AmtConfig::DEFAULT_KEEPALIVE_SECS as u64) * 1000;
         let mut t = 1200;
         for period in 1..=5u8 {
@@ -1925,10 +1925,15 @@ mod tests {
                 }
                 _ => unreachable!(),
             };
-            assert!(
-                matches!(request, AmtMessage::Request { request_nonce, p_flag: false } if request_nonce == nonce),
-                "period {period}: {request:?}"
-            );
+            let AmtMessage::Request {
+                request_nonce,
+                p_flag: false,
+            } = request
+            else {
+                panic!("period {period}: {request:?}");
+            };
+            assert_ne!(request_nonce, nonce, "period {period}: a new nonce");
+            nonce = request_nonce;
             // Nothing more until the relay answers.
             m.tick(t + 1).unwrap();
             assert!(
@@ -2053,11 +2058,15 @@ mod tests {
         // The Update answering the query timer's Request is.
         let ka_ms = (AmtConfig::DEFAULT_KEEPALIVE_SECS as u64) * 1000;
         m.tick(1200 + ka_ms + 1).unwrap();
-        assert_eq!(
-            keepalive_labels_of_updates(&drain(&mut m)),
-            Vec::<bool>::new()
-        );
-        m.handle_datagram(&refresh_query(req_nonce, [7; 6]), 1200 + ka_ms + 50)
+        let sent = drain(&mut m);
+        assert_eq!(keepalive_labels_of_updates(&sent), Vec::<bool>::new());
+        let Some(Event::Transmit { payload, .. }) = sent.first() else {
+            panic!("Expected a Request transmit, got {sent:?}");
+        };
+        let AmtMessage::Request { request_nonce, .. } = AmtMessage::decode(payload).unwrap() else {
+            panic!("Expected a Request");
+        };
+        m.handle_datagram(&refresh_query(request_nonce, [7; 6]), 1200 + ka_ms + 50)
             .unwrap();
         assert_eq!(
             keepalive_labels_of_updates(&drain(&mut m)),
