@@ -813,6 +813,8 @@ impl JsSubscriptionManager {
         self.inner.subscribe(key, ms(now_ms)?).map_err(amt_err)
     }
 
+    /// The leave is retransmitted once from `tick`. After leaving the last
+    /// group, tick until `nextWakeupMs` is `undefined` before `shutdown`.
     pub fn unsubscribe(
         &mut self,
         group: &str,
