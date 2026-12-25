@@ -18,6 +18,7 @@ use tokio::time::Instant;
 use super::platform::NativePlatform;
 use crate::config::AmtConfig;
 use crate::driad::DriadRelayAddress;
+use crate::error::AmtError;
 use crate::gateway::{GatewayState, GroupKey};
 use crate::messages::MessageType;
 use crate::subscription::{Event, SubscriptionManager};
@@ -339,6 +340,9 @@ async fn run_task(
     let mut mgr = SubscriptionManager::new(cfg, platform.clone());
     let mut buf = vec![0u8; recv_buf_bytes];
     let mut shutdown_ack: Option<oneshot::Sender<Result<()>>> = None;
+    // Queries the sender check ignored in this connection attempt: how many,
+    // and the latest sender.
+    let mut ignored: Option<(u64, SocketAddr)> = None;
 
     loop {
         // Compute next wake. If no timer is armed, sleep a long time.
@@ -352,6 +356,10 @@ async fn run_task(
 
             maybe_cmd = cmd_rx.recv() => {
                 let Some(cmd) = maybe_cmd else { break; };
+                // A subscribe while Idle starts a new connection attempt.
+                if matches!(cmd, Cmd::Subscribe { .. }) && mgr.state() == GatewayState::Idle {
+                    ignored = None;
+                }
                 handle_cmd(&mut mgr, cmd, now_ms_local(), &mut shutdown_ack);
             }
 
@@ -365,6 +373,11 @@ async fn run_task(
                                 && buf[..n].first()
                                     == Some(&(MessageType::RelayAdvertisement as u8))) =>
                     {
+                        // Only a Query can be the answer a Request is waiting for.
+                        if buf[..n].first() == Some(&(MessageType::MembershipQuery as u8)) {
+                            ignored = Some((ignored.map_or(0, |(count, _)| count) + 1, from));
+                        }
+                        // Never louder: any stranger can send these.
                         tracing::debug!(target: "amt", %from, "ignored: not from the relay in use");
                     }
                     Ok((n, _)) => {
@@ -440,9 +453,21 @@ async fn run_task(
                     state.store(state_to_u8(GatewayState::Active), Ordering::SeqCst);
                     tracing::info!(target: "amt", "AMT tunnel up");
                 }
-                Event::Warning(e) => {
-                    tracing::warn!(target: "amt", error=?e, "subscription warning");
-                }
+                Event::Warning(e) => match (&e, ignored) {
+                    // Once per connection attempt. Not on DiscoveryFailed: an
+                    // Advertisement passes the check from any sender.
+                    (AmtError::QueryFailed, Some((count, from))) => {
+                        tracing::warn!(
+                            target: "amt",
+                            error = ?e,
+                            ignored = count,
+                            last_from = %from,
+                            "gave up after ignoring Queries not from the relay in use; \
+                             the relay likely answers from another address or port"
+                        );
+                    }
+                    _ => tracing::warn!(target: "amt", error=?e, "subscription warning"),
+                },
             }
         }
         state.store(state_to_u8(mgr.state()), Ordering::SeqCst);

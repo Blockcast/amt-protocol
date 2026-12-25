@@ -86,6 +86,7 @@ class AmtSession @JvmOverloads constructor(
     private var gateway: AmtGateway? = null
     private var socket: DatagramSocket? = null
     private var relay: InetSocketAddress? = null
+    private var discovery: InetSocketAddress? = null
     private var discovered = false
     private var updatesSent = 0L
     private var lastRefreshAt = 0L
@@ -139,7 +140,8 @@ class AmtSession @JvmOverloads constructor(
             }
             gateway = gw
             socket = s
-            relay = InetSocketAddress(address, relayPort)
+            discovery = InetSocketAddress(address, relayPort)
+            relay = discovery
             thread(name = "amt-rx", isDaemon = true) { receiveLoop(s) }
         }
         try {
@@ -289,7 +291,7 @@ class AmtSession @JvmOverloads constructor(
         val gw = gateway ?: return null
         try {
             val type = AmtWire.messageType(datagram)
-            if (!AmtWire.acceptedFrom(type, from, relay)) {
+            if (!AmtWire.acceptedFrom(type, from, relay, discovery)) {
                 droppedDatagrams++
                 return null
             }

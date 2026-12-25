@@ -4,7 +4,7 @@
 
 mod common;
 
-use amt_protocol::messages::AmtMessage;
+use amt_protocol::messages::{AmtMessage, MessageType};
 use amt_protocol::native::AsyncAmtGateway;
 use common::fake_relay::{synth_v4_udp, synth_v6_udp, FakeRelay};
 use std::net::SocketAddr;
@@ -550,4 +550,189 @@ async fn keepalive_requests_continue_under_steady_traffic() {
         let (message, _) = from_gateway(&relay).await;
         assert!(matches!(message, AmtMessage::Request { .. }), "{message:?}");
     }
+}
+
+/// A log sink for one test's `tracing` subscriber.
+#[derive(Clone, Default)]
+struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl Log {
+    fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+}
+
+impl std::io::Write for Log {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A relay that answers every Request from another port: the gateway gives up,
+/// and says once, at WARN, that the sender check is the likely cause. Takes the
+/// whole handshake budget, about 20 s.
+#[tokio::test(flavor = "current_thread")]
+async fn giving_up_names_the_ignored_sender_once() {
+    let log = Log::default();
+    let writer = log.clone();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish(),
+    );
+
+    let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let gw = AsyncAmtGateway::builder("127.0.0.1".parse().unwrap())
+        .relay_port(relay.local_addr().unwrap().port())
+        .build()
+        .await
+        .unwrap();
+    gw.subscribe(
+        "232.0.0.1".parse().unwrap(),
+        Some("10.0.0.1".parse().unwrap()),
+    )
+    .await
+    .unwrap();
+
+    let serve = async {
+        let mut buf = [0u8; 2048];
+        loop {
+            let (n, gateway) = relay.recv_from(&mut buf).await.unwrap();
+            match AmtMessage::decode(&buf[..n]).unwrap() {
+                AmtMessage::RelayDiscovery { nonce } => {
+                    let advertisement = AmtMessage::RelayAdvertisement {
+                        nonce,
+                        relay_address: "127.0.0.1".parse().unwrap(),
+                    };
+                    relay
+                        .send_to(&advertisement.encode(), gateway)
+                        .await
+                        .unwrap();
+                }
+                AmtMessage::Request { request_nonce, .. } => {
+                    other
+                        .send_to(&query(request_nonce, [9; 6]), gateway)
+                        .await
+                        .unwrap();
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+    };
+    let gave_up = async {
+        while !log.text().contains("gave up") {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(40), async {
+        tokio::select! {
+            _ = serve => {}
+            _ = gave_up => {}
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("never gave up: {}", log.text()));
+    gw.shutdown().await.unwrap();
+
+    let text = log.text();
+    let sender = format!("last_from={}", other.local_addr().unwrap());
+    assert_eq!(text.lines().count(), 1, "one line for the attempt: {text}");
+    for want in [
+        "QueryFailed",
+        "ignored=4",
+        sender.as_str(),
+        "another address or port",
+    ] {
+        assert!(text.contains(want), "no {want}: {text}");
+    }
+}
+
+/// A stray datagram is no reason to blame the sender check when Discovery goes
+/// unanswered, nor in a later attempt. Takes two handshake budgets, about 40 s.
+#[tokio::test(flavor = "current_thread")]
+async fn a_stray_datagram_is_not_blamed_for_another_give_up() {
+    let log = Log::default();
+    let writer = log.clone();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish(),
+    );
+
+    let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let gw = AsyncAmtGateway::builder("127.0.0.1".parse().unwrap())
+        .relay_port(relay.local_addr().unwrap().port())
+        .build()
+        .await
+        .unwrap();
+    let group = "232.0.0.1".parse().unwrap();
+    let source = Some("10.0.0.1".parse().unwrap());
+    let gave_up = |error: &'static str| {
+        let log = log.clone();
+        async move {
+            tokio::time::timeout(Duration::from_secs(40), async {
+                while !log.text().contains(error) {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("no {error}: {}", log.text()));
+        }
+    };
+
+    // Shaped like a Query, so the sender check counts it.
+    let stray = [MessageType::MembershipQuery as u8, 0, 0, 0, 0, 0, 0, 0];
+
+    gw.subscribe(group, source).await.unwrap();
+    let (_, gateway) = from_gateway(&relay).await;
+    other.send_to(&stray, gateway).await.unwrap();
+    gave_up("DiscoveryFailed").await;
+
+    // Another stray while Idle, then an attempt that Requests never answer.
+    other.send_to(&stray, gateway).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // Drop the unanswered Discoveries still queued on the relay socket.
+    let mut buf = [0u8; 2048];
+    while relay.try_recv_from(&mut buf).is_ok() {}
+    gw.subscribe(group, source).await.unwrap();
+    // Not from_gateway: its 5 s limit is the gap between Requests.
+    let serve = async {
+        loop {
+            let (n, gateway) = relay.recv_from(&mut buf).await.unwrap();
+            match AmtMessage::decode(&buf[..n]).unwrap() {
+                AmtMessage::RelayDiscovery { nonce } => {
+                    let advertisement = AmtMessage::RelayAdvertisement {
+                        nonce,
+                        relay_address: "127.0.0.1".parse().unwrap(),
+                    };
+                    relay
+                        .send_to(&advertisement.encode(), gateway)
+                        .await
+                        .unwrap();
+                }
+                // Not a Query, so not the missing answer.
+                _ => {
+                    other.send_to(&[0; 8], gateway).await.unwrap();
+                }
+            }
+        }
+    };
+    tokio::select! {
+        _ = serve => {}
+        _ = gave_up("QueryFailed") => {}
+    }
+    gw.shutdown().await.unwrap();
+
+    let text = log.text();
+    assert!(!text.contains("another address"), "{text}");
 }

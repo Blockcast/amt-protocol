@@ -1,6 +1,7 @@
 package com.blockcast.amt
 
 import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.SocketAddress
 
 /**
@@ -26,12 +27,22 @@ object AmtWire {
 
     /**
      * Whether a datagram of [type] from [from] may reach the gateway when [relay] is the
-     * learned relay. Multicast Data carries no MAC and a Query's MAC only binds the nonce,
-     * so both must come from the relay. Everything else passes: an anycast discovery reply
-     * may come from the relay's unicast address, and the native side checks its nonce.
+     * learned relay and [discovery] is where the Relay Discovery went, both at the relay's
+     * port. Multicast Data carries no MAC and a Query's MAC only binds the nonce, so both
+     * must come from one of the two: [discovery] stays valid after the Advertisement because
+     * a load balancer on the way can rewrite the relay's source to it. `0.0.0.0` and `::`
+     * never match. Everything else passes: an anycast discovery reply may come from the
+     * relay's unicast address, and the native side checks its nonce.
      */
-    fun acceptedFrom(type: Int, from: SocketAddress, relay: SocketAddress?): Boolean =
-        (type != MULTICAST_DATA && type != MEMBERSHIP_QUERY) || from == relay
+    fun acceptedFrom(
+        type: Int,
+        from: SocketAddress,
+        relay: SocketAddress?,
+        discovery: SocketAddress? = null,
+    ): Boolean =
+        (type != MULTICAST_DATA && type != MEMBERSHIP_QUERY) ||
+            ((from == relay || from == discovery) &&
+                (from as? InetSocketAddress)?.address?.isAnyLocalAddress != true)
 
     /**
      * Relay unicast address carried in a Relay Advertisement (section 5.1.2), where the
