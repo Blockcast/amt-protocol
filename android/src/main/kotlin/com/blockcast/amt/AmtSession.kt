@@ -94,8 +94,11 @@ class AmtSession @JvmOverloads constructor(
      * has a new nonce, so the Query answering this one would be refused.
      */
     private var pendingRequest: ByteArray? = null
-    /** [join] calls waiting for a Query. */
-    private var joining = 0
+    /** The channel of each [join] waiting for a Query. */
+    private val joining = ArrayList<SsmChannel>()
+    /** [leave] calls so far; a change fails the [join]s that waited across it. */
+    private var leaves = 0L
+    /** Channels a Membership Update has carried since the last [leave]. */
     private val channels = LinkedHashSet<SsmChannel>()
 
     /** Datagrams the gateway refused since [open]: stale nonce, malformed, or wrong state. Diagnostics only. */
@@ -115,7 +118,7 @@ class AmtSession @JvmOverloads constructor(
     val state: AmtGateway.State?
         get() = lock.withLock { gateway?.state }
 
-    /** Channels joined since [open] or the last [leave]. */
+    /** Channels reported to the relay since [open] or the last [leave]. */
     val joinedChannels: Set<SsmChannel>
         get() = lock.withLock { channels.toSet() }
 
@@ -172,34 +175,36 @@ class AmtSession @JvmOverloads constructor(
      * [AmtGateway.State.ACTIVE] and the channel's packets reach the listener.
      *
      * @throws AmtException [AmtError.TIMEOUT] when the relay does not answer,
-     *   [AmtError.INVALID_STATE] before [open].
+     *   [AmtError.INVALID_STATE] before [open] or when [leave] is called while waiting,
+     *   [AmtError.CLOSED] when [close] is.
      * @throws IOException on socket failure.
      */
     @Throws(IOException::class)
     fun join(channel: SsmChannel) {
-        var added = false
-        val before = lock.withLock {
+        // Held except while waiting, so no Query lands between a timeout and its cleanup.
+        lock.withLock {
             if (gateway == null) throw AmtException(AmtError.INVALID_STATE, "session is not open")
-            added = channels.add(channel)
-            joining++
-            updatesSent
-        }
-        var joined = false
-        try {
-            exchange(
-                what = "membership for $channel",
-                send = ::request,
-                done = { updatesSent > before },
-            )
-            joined = true
-        } finally {
-            lock.withLock {
-                joining--
-                if (!joined) {
-                    // A channel joined earlier stays joined.
-                    if (added) channels -= channel
+            joining += channel
+            val before = updatesSent
+            val generation = leaves
+            var joined = false
+            try {
+                exchange(
+                    what = "membership for $channel",
+                    send = ::request,
+                    done = { updatesSent > before || leaves != generation },
+                )
+                if (leaves != generation) {
+                    val error = if (gateway == null) AmtError.CLOSED else AmtError.INVALID_STATE
+                    throw AmtException(error, "left while joining $channel")
+                }
+                joined = true
+            } finally {
+                // leave() has already forgotten the joins it failed.
+                if (leaves == generation) {
+                    joining -= channel
                     // No join waits any longer: the next Request starts a new query process.
-                    if (joining == 0) pendingRequest = null
+                    if (!joined && joining.isEmpty()) pendingRequest = null
                 }
             }
         }
@@ -208,7 +213,8 @@ class AmtSession @JvmOverloads constructor(
     /**
      * End the tunnel: send the Teardown (section 5.2.3.7) when the relay supports one,
      * then return the gateway to [AmtGateway.State.IDLE] with the relay still known, so
-     * [join] can be called again. No-op when nothing is joined or the session is closed.
+     * [join] can be called again. A [join] still waiting fails. No-op when the session is
+     * closed.
      * Best effort: while a refresh is in flight the gateway is not ACTIVE, so no Teardown
      * is sent and the relay forwards until its membership timer expires.
      *
@@ -218,10 +224,16 @@ class AmtSession @JvmOverloads constructor(
     fun leave() {
         lock.withLock {
             val gw = gateway ?: return
-            if (gw.state == AmtGateway.State.ACTIVE) gw.sendTeardown()?.let(::sendToRelay)
-            channels.clear()
-            pendingRequest = null
-            gw.reset()
+            try {
+                if (gw.state == AmtGateway.State.ACTIVE) gw.sendTeardown()?.let(::sendToRelay)
+            } finally {
+                channels.clear()
+                joining.clear()
+                leaves++
+                pendingRequest = null
+                gw.reset()
+                changed.signalAll()
+            }
         }
     }
 
@@ -323,16 +335,18 @@ class AmtSession @JvmOverloads constructor(
                 AmtWire.MEMBERSHIP_QUERY -> {
                     gw.handleQuery(datagram)
                     pendingRequest = null
-                    if (channels.isEmpty()) {
+                    val wanted = channels + joining
+                    if (wanted.isEmpty()) {
                         // A Query for a join that was since abandoned: nothing to report.
                         gw.reset()
                         return null
                     }
                     gw.rebindTeardown()?.let(::sendToRelay)
-                    for ((source, members) in channels.groupBy { it.source }) {
+                    for ((source, members) in wanted.groupBy { it.source }) {
                         val report = IgmpSsm.joinReport(source.literal, members.map { it.group.literal })
                         sendToRelay(gw.sendUpdate(report))
                     }
+                    channels += joining
                     updatesSent++
                     lastRefreshAt = System.nanoTime()
                     changed.signalAll()

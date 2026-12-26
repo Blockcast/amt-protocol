@@ -1,18 +1,22 @@
 package com.blockcast.amt
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
 import java.net.DatagramPacket
+import java.io.IOException
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.SocketException
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 
 /**
@@ -91,6 +95,88 @@ class AmtSessionTest {
         }
     }
 
+    @Test
+    fun aLeaveWhoseTeardownFailsStillForgetsTheTunnel() {
+        assumeTrue("host libamt_protocol.so not given (-PamtNativeDir)", System.getProperty("amt.nativeDir") != null)
+        FakeRelay().use { relay ->
+            relay.supportsTeardown = true
+            AmtSession("127.0.0.1", silent, relayPort = relay.port).use { session ->
+                session.open()
+                session.join(SsmChannel("203.0.113.9", "232.1.1.1"))
+                // Closing the socket under the session is what makes the Teardown send throw.
+                val field = AmtSession::class.java.getDeclaredField("socket").apply { isAccessible = true }
+                (field.get(session) as DatagramSocket).close()
+                assertThrows(IOException::class.java) { session.leave() }
+                assertEquals(emptySet<SsmChannel>(), session.joinedChannels)
+                assertEquals(AmtGateway.State.IDLE, session.state)
+            }
+        }
+    }
+
+    @Test(timeout = 10_000)
+    fun aJoinSucceedsOnlyOnceItsChannelWasReported() {
+        assumeTrue("host libamt_protocol.so not given (-PamtNativeDir)", System.getProperty("amt.nativeDir") != null)
+        FakeRelay().use { relay ->
+            AmtSession("127.0.0.1", silent, relayPort = relay.port, replyTimeoutMillis = 1_000, attempts = 1).use { session ->
+                session.open()
+                relay.answerRequests = false
+                val shared = SsmChannel("203.0.113.9", "232.1.1.1")
+                val other = SsmChannel("203.0.113.9", "232.1.1.2")
+                val (first, firstFailure) = joinInBackground(session, shared)
+                relay.awaitRequests(1)
+                Thread.sleep(500)
+                val (second, secondFailure) = joinInBackground(session, shared)
+                relay.awaitRequests(2)
+                // The first join times out while the second still has half its wait left.
+                first.join()
+                assertEquals(AmtError.TIMEOUT, (firstFailure.get() as AmtException).error)
+                relay.answerRequests = true
+                session.join(other)
+                second.join()
+                assertNull(secondFailure.get())
+                assertEquals(setOf(shared, other), session.joinedChannels)
+            }
+        }
+    }
+
+    @Test(timeout = 10_000)
+    fun leaveFailsAWaitingJoin() {
+        assumeTrue("host libamt_protocol.so not given (-PamtNativeDir)", System.getProperty("amt.nativeDir") != null)
+        FakeRelay().use { relay ->
+            AmtSession("127.0.0.1", silent, relayPort = relay.port).use { session ->
+                session.open()
+                relay.answerRequests = false
+                val channel = SsmChannel("203.0.113.9", "232.1.1.1")
+                val (waiting, failure) = joinInBackground(session, channel)
+                relay.awaitRequests(1)
+                session.leave()
+                // Well inside the 3 x 2 s the join would otherwise wait.
+                waiting.join(1_000)
+                assertFalse("join still waiting after leave", waiting.isAlive)
+                assertEquals(AmtError.INVALID_STATE, (failure.get() as AmtException).error)
+                relay.answerRequests = true
+                session.join(channel)
+                assertEquals(setOf(channel), session.joinedChannels)
+            }
+        }
+    }
+
+    private val silent = object : AmtSession.Listener {
+        override fun onPacket(ipPacket: ByteArray) {}
+    }
+
+    private fun joinInBackground(session: AmtSession, channel: SsmChannel): Pair<Thread, AtomicReference<Exception?>> {
+        val failure = AtomicReference<Exception?>()
+        val joiner = thread {
+            try {
+                session.join(channel)
+            } catch (e: Exception) {
+                failure.set(e)
+            }
+        }
+        return joiner to failure
+    }
+
     /** Advertisement, Query, then Multicast Data every 5 ms once an Update arrives (RFC 7450 section 5.1). */
     private class FakeRelay : AutoCloseable {
         private val socket = DatagramSocket(0, InetAddress.getLoopbackAddress())
@@ -102,6 +188,14 @@ class AmtSessionTest {
 
         @Volatile
         var answerRequests = true
+
+        /** Set the Query's G flag and Gateway Address fields, so the gateway sends a Teardown. */
+        @Volatile
+        var supportsTeardown = false
+
+        fun awaitRequests(count: Int) {
+            while (requests.get() < count) Thread.sleep(5)
+        }
 
         /** The nonce of every Request received. */
         val nonces = CopyOnWriteArrayList<List<Byte>>()
@@ -128,7 +222,9 @@ class AmtSessionTest {
                             nonces += nonce.toList()
                             Thread.sleep(queryDelayMillis)
                             // Type, flags, Response MAC, Request Nonce, then an opaque query.
-                            if (answerRequests) byteArrayOf(4, 0, 1, 2, 3, 4, 5, 6) + nonce + ByteArray(8) else null
+                            val flags: Byte = if (supportsTeardown) 1 else 0
+                            val gatewayFields = ByteArray(if (supportsTeardown) 18 else 0)
+                            if (answerRequests) byteArrayOf(4, flags, 1, 2, 3, 4, 5, 6) + nonce + ByteArray(8) + gatewayFields else null
                         }
                         5 -> {
                             gateway = packet.socketAddress as InetSocketAddress
