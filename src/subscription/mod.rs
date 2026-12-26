@@ -85,6 +85,9 @@ pub struct SubscriptionManager<P: Platform> {
     /// [Unsolicited Report Interval])" (RFC 3376 §5.1, RFC 3810 §6.1).
     report_retransmissions: u8,
     next_report_retransmission_ms: Option<u64>,
+    /// Leaves still owed their one retransmission, with when it is due. A
+    /// current-state report cannot stand in for a lost leave.
+    leave_retransmissions: Vec<(GroupKey, u64)>,
     /// Draws the retransmission delays; the inner gateway draws its nonces from
     /// the same source.
     platform: Arc<P>,
@@ -129,6 +132,7 @@ impl<P: Platform> SubscriptionManager<P> {
             robustness: None,
             report_retransmissions: 0,
             next_report_retransmission_ms: None,
+            leave_retransmissions: Vec::new(),
             platform,
             out_queue: VecDeque::new(),
             shutting_down: false,
@@ -182,8 +186,10 @@ impl<P: Platform> SubscriptionManager<P> {
             if self.groups.len() + self.pending.len() >= MAX_GROUPS_PER_TUNNEL {
                 return Err(AmtError::TunnelFull);
             }
-            self.pending.push_back(key);
+            self.pending.push_back(key.clone());
         }
+        // A leave retransmitted after this join would undo it.
+        self.leave_retransmissions.retain(|(k, _)| k != &key);
         match self.inner.state() {
             GatewayState::Idle => self.start_discovery(now_ms)?,
             GatewayState::Discovering | GatewayState::Requesting | GatewayState::Querying => { /* queued; handshake in flight */
@@ -612,9 +618,14 @@ impl<P: Platform> SubscriptionManager<P> {
     }
 
     /// Unsubscribe from a (group, source). In Active state, emits an incremental
-    /// BLOCK_OLD_SOURCES Update. In all other states, just removes from groups/pending.
-    /// Unknown keys are a silent no-op.
-    pub fn unsubscribe(&mut self, key: &GroupKey, _now_ms: u64) -> Result<()> {
+    /// leave Update and owes it one retransmission after under
+    /// [`UNSOLICITED_REPORT_INTERVAL_MS`], as the IWA gateway does, whatever the
+    /// relay's QRV. Joining the same (group, source) again drops it; leaving the
+    /// last group does not. A caller that shuts down once no group is left
+    /// therefore ticks until [`Self::next_wakeup_ms`] is `None` first. In all
+    /// other states, just removes from groups/pending. Unknown keys are a silent
+    /// no-op.
+    pub fn unsubscribe(&mut self, key: &GroupKey, now_ms: u64) -> Result<()> {
         if self.shutting_down {
             return Err(AmtError::ShutdownInProgress);
         }
@@ -633,6 +644,29 @@ impl<P: Platform> SubscriptionManager<P> {
         if !was_announced || self.inner.state() != GatewayState::Active {
             return Ok(());
         }
+        if self.transmit_leave(key)? {
+            let due = now_ms + self.report_retransmission_delay_ms();
+            self.leave_retransmissions.push((key.clone(), due));
+        }
+        Ok(())
+    }
+
+    /// Whether shutdown must still wait for an owed leave retransmission,
+    /// which only goes out while Active. A relay that takes the Teardown gets
+    /// the owed leaves now instead.
+    #[cfg(feature = "native")]
+    pub(crate) fn leave_holds_shutdown(&mut self) -> Result<bool> {
+        if self.inner.state() == GatewayState::Active && self.inner.takes_teardown() {
+            for (key, _) in std::mem::take(&mut self.leave_retransmissions) {
+                self.transmit_leave(&key)?;
+            }
+        }
+        Ok(!self.leave_retransmissions.is_empty())
+    }
+
+    /// Queue the Update that leaves `key`, built from the groups still joined.
+    /// `false`: there is nothing to leave.
+    fn transmit_leave(&mut self, key: &GroupKey) -> Result<bool> {
         let relay = self.inner.relay_address().ok_or(AmtError::InvalidState)?;
         let remaining: Vec<Option<IpAddr>> = self
             .groups
@@ -643,7 +677,7 @@ impl<P: Platform> SubscriptionManager<P> {
         if remaining.contains(&None) {
             // An any-source join still holds the group at EXCLUDE {}: there is
             // nothing to leave, and a BLOCK would exclude the source for it.
-            return Ok(());
+            return Ok(false);
         }
         let report = if key.source.is_none() && !remaining.is_empty() {
             // The any-source join left; the group stays joined to the sources.
@@ -663,7 +697,7 @@ impl<P: Platform> SubscriptionManager<P> {
             payload: msg.encode(),
             keepalive: false,
         });
-        Ok(())
+        Ok(true)
     }
 
     fn emit_incremental_allow(&mut self, key: &GroupKey) -> Result<()> {
@@ -741,8 +775,16 @@ impl<P: Platform> SubscriptionManager<P> {
             }
             return Ok(());
         }
-        // 3. The next robustness retransmission of the latest join.
+        // 3. Retransmissions: each due leave, then the latest join's next one.
         if self.inner.state() == GatewayState::Active {
+            while let Some(i) = self
+                .leave_retransmissions
+                .iter()
+                .position(|(_, due)| now_ms >= *due)
+            {
+                let (key, _) = self.leave_retransmissions.remove(i);
+                self.transmit_leave(&key)?;
+            }
             if let Some(due) = self.next_report_retransmission_ms {
                 if now_ms >= due {
                     self.retransmit_join_report(now_ms)?;
@@ -800,6 +842,7 @@ impl<P: Platform> SubscriptionManager<P> {
             if let Some(t) = self.next_report_retransmission_ms {
                 candidates.push(t);
             }
+            candidates.extend(self.leave_retransmissions.iter().map(|(_, due)| *due));
         }
         candidates.into_iter().min()
     }
@@ -815,6 +858,11 @@ impl<P: Platform> SubscriptionManager<P> {
     /// Teardown, and a Teardown without the Gateway Address fields it
     /// authenticates against could never be accepted (RFC 7450 §5.1.4.5,
     /// §5.3.3.5).
+    ///
+    /// A pending leave retransmission is dropped, as the IWA gateway drops it on
+    /// destroy: the Teardown ends every membership of the tunnel. Against a
+    /// relay without Teardown support the first leave is then the only one.
+    /// `AsyncAmtGateway::shutdown` therefore sends it before calling this.
     pub fn shutdown(&mut self, _now_ms: u64) -> Result<()> {
         self.shutting_down = true;
         if self.inner.state() == GatewayState::Active {
@@ -1381,10 +1429,119 @@ mod tests {
         }
     }
 
-    /// A retransmission is rebuilt when it goes out, so once every group has
-    /// left there is nothing to repeat and nothing is sent or left armed.
+    /// Tick through every timer due within one Unsolicited Report Interval of
+    /// `from`, returning the Updates sent.
+    fn updates_within_interval(
+        m: &mut SubscriptionManager<TestPlatform>,
+        from: u64,
+    ) -> Vec<(AmtMessage, bool)> {
+        let mut sent = Vec::new();
+        while let Some(due) = m
+            .next_wakeup_ms()
+            .filter(|due| *due < from + UNSOLICITED_REPORT_INTERVAL_MS)
+        {
+            m.tick(due).unwrap();
+            sent.extend(updates(&drain(m)));
+        }
+        sent
+    }
+
+    /// A leave is sent once more, without a QRV too, and leaving the last group
+    /// does not cancel it.
     #[test]
-    fn no_retransmission_once_every_group_has_left() {
+    fn a_leave_is_retransmitted_once_even_for_the_last_group() {
+        let mut m = mgr();
+        let key = ssm("232.0.0.1", "10.0.0.1");
+        drive_to_active(&mut m, key.clone());
+        m.unsubscribe(&key, 1400).unwrap();
+        drain(&mut m);
+        let due = m.next_wakeup_ms().expect("the leave is owed again");
+        assert!(due > 1400 && due < 1400 + UNSOLICITED_REPORT_INTERVAL_MS);
+        m.tick(due - 1).unwrap();
+        assert!(drain(&mut m).is_empty(), "early");
+        m.tick(due).unwrap();
+        let sent = updates(&drain(&mut m));
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(!sent[0].1, "not a keep-alive");
+        assert_eq!(report_of(&sent[0].0), report::build_block_v4(&key).unwrap());
+        assert_eq!(m.next_wakeup_ms(), None);
+    }
+
+    #[test]
+    fn every_left_group_is_retransmitted() {
+        let mut m = joined();
+        let keys = [ssm("232.0.0.1", "10.0.0.1"), ssm("232.0.0.2", "10.0.0.1")];
+        m.subscribe(keys[1].clone(), 1300).unwrap();
+        drain(&mut m);
+        for key in &keys {
+            m.unsubscribe(key, 1400).unwrap();
+        }
+        drain(&mut m);
+        let sent = updates_within_interval(&mut m, 1400);
+        let mut reports: Vec<&[u8]> = sent.iter().map(|(u, _)| report_of(u)).collect();
+        reports.sort();
+        let mut blocks = keys.map(|k| report::build_block_v4(&k).unwrap());
+        blocks.sort();
+        assert_eq!(reports, blocks);
+    }
+
+    #[test]
+    fn a_rejoin_drops_the_pending_leave_retransmission() {
+        let mut m = joined();
+        let key = ssm("232.0.0.1", "10.0.0.1");
+        m.unsubscribe(&key, 1400).unwrap();
+        m.subscribe(key, 1401).unwrap();
+        drain(&mut m);
+        assert!(updates_within_interval(&mut m, 1401).is_empty());
+    }
+
+    /// Rebuilt when it goes out: an any-source join made meanwhile holds the
+    /// group, and a BLOCK would exclude the source from it.
+    #[test]
+    fn a_leave_retransmission_never_excludes_a_later_any_source_join() {
+        let mut m = joined();
+        m.unsubscribe(&ssm("232.0.0.1", "10.0.0.1"), 1400).unwrap();
+        m.subscribe(asm("232.0.0.1"), 1401).unwrap();
+        drain(&mut m);
+        assert!(updates_within_interval(&mut m, 1401).is_empty());
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn an_owed_leave_holds_shutdown_only_without_teardown_support() {
+        let key = ssm("232.0.0.1", "10.0.0.1");
+
+        let mut m = joined();
+        m.unsubscribe(&key, 1400).unwrap();
+        drain(&mut m);
+        assert!(!m.leave_holds_shutdown().unwrap());
+        assert_eq!(sent_types(&drain(&mut m)), [0x05], "the leave, at once");
+
+        let mut m = mgr();
+        drive_to_active_via(&mut m, key.clone(), None);
+        m.unsubscribe(&key, 1400).unwrap();
+        drain(&mut m);
+        assert!(m.leave_holds_shutdown().unwrap());
+        assert!(drain(&mut m).is_empty());
+    }
+
+    #[test]
+    fn shutdown_drops_a_pending_leave_retransmission() {
+        let mut m = joined();
+        m.unsubscribe(&ssm("232.0.0.1", "10.0.0.1"), 1400).unwrap();
+        drain(&mut m);
+        m.shutdown(1401).unwrap();
+        assert_eq!(sent_types(&drain(&mut m)), [0x07], "only the Teardown");
+        assert_eq!(m.next_wakeup_ms(), None);
+        m.tick(1400 + UNSOLICITED_REPORT_INTERVAL_MS).unwrap();
+        assert!(drain(&mut m).is_empty());
+    }
+
+    /// The join retransmission repeats a current-state report, so once every
+    /// group has left there is nothing of it to repeat: only the leave's own
+    /// retransmission goes out.
+    #[test]
+    fn no_join_retransmission_once_every_group_has_left() {
         let mut m = mgr();
         let key = ssm("232.0.0.1", "10.0.0.1");
         drive_to_active_querying(
@@ -1393,12 +1550,12 @@ mod tests {
             Some(relay_observed_gateway()),
             query::fixtures::igmpv3_general_query(2),
         );
-        let due = m.next_wakeup_ms().unwrap();
         m.unsubscribe(&key, 1201).unwrap();
         assert_eq!(updates(&drain(&mut m)).len(), 1, "the leave");
+        let sent = updates_within_interval(&mut m, 1201);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(report_of(&sent[0].0), report::build_block_v4(&key).unwrap());
         assert_eq!(m.next_wakeup_ms(), None);
-        m.tick(due).unwrap();
-        assert!(updates(&drain(&mut m)).is_empty());
     }
 
     /// A join while Active is a state change of its own (RFC 3376 §5.1): its

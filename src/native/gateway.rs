@@ -20,7 +20,7 @@ use crate::config::AmtConfig;
 use crate::driad::DriadRelayAddress;
 use crate::gateway::{GatewayState, GroupKey};
 use crate::messages::MessageType;
-use crate::subscription::{Event, SubscriptionManager};
+use crate::subscription::{Event, SubscriptionManager, UNSOLICITED_REPORT_INTERVAL_MS};
 
 /// Public data event: one demultiplexed inner UDP packet.
 #[derive(Debug, Clone)]
@@ -188,7 +188,10 @@ impl AsyncAmtGateway {
         rx.await.map_err(|_| anyhow!("unsubscribe ack dropped"))?
     }
 
-    /// Initiate graceful shutdown. Waits for the runtime task to finish.
+    /// Initiate graceful shutdown. Waits for the runtime task to finish, which
+    /// first sends any leave retransmission still owed: at once if the relay
+    /// takes a Teardown, else on schedule, taking at most
+    /// [`UNSOLICITED_REPORT_INTERVAL_MS`] longer.
     /// Returns `Err(...)` if a fatal runtime error was observed during the
     /// lifetime of this gateway.
     pub async fn shutdown(self) -> Result<()> {
@@ -339,6 +342,8 @@ async fn run_task(
     let mut mgr = SubscriptionManager::new(cfg, platform.clone());
     let mut buf = vec![0u8; recv_buf_bytes];
     let mut shutdown_ack: Option<oneshot::Sender<Result<()>>> = None;
+    // Set by Cmd::Shutdown: when to stop waiting for owed leaves.
+    let mut shutdown_by: Option<Instant> = None;
 
     loop {
         // Compute next wake. If no timer is armed, sleep a long time.
@@ -346,13 +351,21 @@ async fn run_task(
             .next_wakeup_ms()
             .map(|ms| Instant::now() + duration_until(ms, now_ms_local()))
             .unwrap_or_else(|| Instant::now() + Duration::from_secs(3600));
+        let next_wake = shutdown_by.map_or(next_wake, |by| next_wake.min(by));
 
         tokio::select! {
             biased;
 
-            maybe_cmd = cmd_rx.recv() => {
+            // Not read while shutting down: a caller that drops its shutdown()
+            // future closes the channel, and must not cost the Teardown.
+            maybe_cmd = cmd_rx.recv(), if shutdown_ack.is_none() => {
                 let Some(cmd) = maybe_cmd else { break; };
                 handle_cmd(&mut mgr, cmd, now_ms_local(), &mut shutdown_ack);
+                if shutdown_ack.is_some() {
+                    shutdown_by = Some(
+                        Instant::now() + Duration::from_millis(UNSOLICITED_REPORT_INTERVAL_MS),
+                    );
+                }
             }
 
             r = sock.recv_from(&mut buf) => {
@@ -398,6 +411,19 @@ async fn run_task(
         }
         // Every pass, not only on the timer: steady traffic never lets it fire.
         let _ = mgr.tick(now_ms_local());
+
+        // A relay without Teardown support needs the owed leaves. They only go
+        // out while Active, hence the time limit.
+        if shutdown_by
+            .is_some_and(|by| !mgr.leave_holds_shutdown().unwrap_or(false) || Instant::now() >= by)
+        {
+            shutdown_by = None;
+            if let Err(e) = mgr.shutdown(now_ms_local()) {
+                if let Some(ack) = shutdown_ack.take() {
+                    let _ = ack.send(Err(anyhow!(e)));
+                }
+            }
+        }
 
         // Drain events emitted this turn.
         while let Some(ev) = mgr.poll_event() {
@@ -479,14 +505,7 @@ fn handle_cmd(
         Cmd::Unsubscribe { key, ack } => {
             let _ = ack.send(mgr.unsubscribe(&key, now_ms).map_err(|e| anyhow!(e)));
         }
-        Cmd::Shutdown { ack } => {
-            let r = mgr.shutdown(now_ms).map_err(|e| anyhow!(e));
-            if r.is_err() {
-                let _ = ack.send(r);
-            } else {
-                *shutdown_ack = Some(ack);
-            }
-        }
+        Cmd::Shutdown { ack } => *shutdown_ack = Some(ack),
     }
 }
 
