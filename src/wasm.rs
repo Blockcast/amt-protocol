@@ -729,7 +729,10 @@ impl JsSubscriptionManager {
     /// Constructor with the handshake knobs the browser caller needs.
     ///
     /// @param handshake_transmissions - Transmissions per Discovery / Request (default 4)
-    /// @param rfc7450_retransmit - Jittered RFC 7450 retransmit timeouts instead of fixed 5 s
+    /// @param rfc7450_retransmit - Jittered RFC 7450 retransmit timeouts instead of fixed 5 s,
+    ///   resending the same Discovery or Request. An unanswered Request then ends in a
+    ///   `QueryFailed` warning with no rediscovery: the manager stays idle until
+    ///   `subscribe` is called again.
     /// @param advertised - "adopt" (default), "ignore" (D=1: Request goes to the configured
     ///   relay) or "validate" (D=0: Request goes to the advertised address if it is a unicast
     ///   address of the relay's family and `address_allowed` returns true for it)

@@ -778,27 +778,23 @@ impl<P: Platform> SubscriptionManager<P> {
                     // §5.2.3.5.3: with RFC 7450 timers the saved Request is
                     // retransmitted, so a late Query still counts. The caller
                     // chooses what follows: rediscovery, or another relay.
-                    if self.cfg.rfc7450_retransmit {
-                        if self.request_retries < self.max_retransmissions() {
-                            self.request_retries += 1;
-                            self.transmit_handshake_message()?;
-                            self.last_request_at_ms = Some(now_ms);
-                            self.request_timeout_ms =
-                                self.draw_timeout_ms(self.request_retries, REQUEST_TIMEOUT_MS);
-                        } else {
-                            self.inner.reset();
-                            self.last_request_at_ms = None;
-                            self.out_queue
-                                .push_back(Event::Warning(AmtError::QueryFailed));
-                        }
+                    let rfc7450 = self.cfg.rfc7450_retransmit;
+                    if rfc7450 && self.request_retries < self.max_retransmissions() {
+                        self.request_retries += 1;
+                        self.transmit_handshake_message()?;
+                        self.last_request_at_ms = Some(now_ms);
+                        self.request_timeout_ms =
+                            self.draw_timeout_ms(self.request_retries, REQUEST_TIMEOUT_MS);
                         return Ok(());
                     }
+                    // Back to the configured address: the relay an
+                    // Advertisement named has not answered.
                     self.inner.reset();
+                    self.inner
+                        .set_relay(self.cfg.relay_address, self.cfg.relay_port);
                     self.last_request_at_ms = None;
-                    if self.discovery_restarts < self.max_retransmissions() {
+                    if !rfc7450 && self.discovery_restarts < self.max_retransmissions() {
                         self.discovery_restarts += 1;
-                        self.inner
-                            .set_relay(self.cfg.relay_address, self.cfg.relay_port);
                         self.start_discovery(now_ms)?;
                     } else {
                         self.discovery_restarts = 0;
@@ -2825,7 +2821,7 @@ mod tests {
         let nonce = u32::from_be_bytes(discovery[0][4..8].try_into().unwrap());
         let advertisement = AmtMessage::RelayAdvertisement {
             nonce,
-            relay_address: "192.0.2.96".parse().unwrap(),
+            relay_address: "192.0.2.200".parse().unwrap(),
         };
         m.handle_datagram(&advertisement.encode(), t).unwrap();
         let request = sent(&mut m);
@@ -2844,6 +2840,13 @@ mod tests {
         );
         assert_eq!(m.state(), GatewayState::Idle);
         assert_eq!(m.next_wakeup_ms(), None);
+
+        // The next attempt asks the configured address, not the advertised one.
+        m.subscribe(key1(), t).unwrap();
+        match &drain(&mut m)[..] {
+            [Event::Transmit { dst, .. }] => assert_eq!(dst.to_string(), "192.0.2.96"),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
