@@ -869,6 +869,18 @@ impl JsSubscriptionManager {
         out
     }
 
+    /// Running totals of Multicast Data the (S,G) filter dropped, as a plain
+    /// object: `foreignGroup` (no subscription names the destination group) and
+    /// `foreignSource` (the group is subscribed, but not from that source).
+    #[wasm_bindgen(getter, js_name = filterDrops)]
+    pub fn filter_drops(&self) -> js_sys::Object {
+        let d = self.inner.filter_drops();
+        let out = js_sys::Object::new();
+        set(&out, "foreignGroup", (d.foreign_group as f64).into());
+        set(&out, "foreignSource", (d.foreign_source as f64).into());
+        out
+    }
+
     /// Take every queued event, oldest first. Each is a plain object with a
     /// `type` of `transmit` (`dst`, `port`, `payload`, `keepalive`), `data`
     /// (`src`, `group`, `srcPort`, `dstPort`, `payload`), `handshakeComplete`
@@ -1229,6 +1241,15 @@ mod js_shape_tests {
             "badChecksum",
         ] {
             assert_eq!(get(&stats, key).as_f64(), Some(0.0), "{key}");
+        }
+    }
+
+    #[wasm_bindgen_test]
+    fn filter_drops_is_a_plain_object() {
+        let m = JsSubscriptionManager::new("192.0.2.1", None, None).unwrap();
+        let drops: JsValue = m.filter_drops().into();
+        for key in ["foreignGroup", "foreignSource"] {
+            assert_eq!(get(&drops, key).as_f64(), Some(0.0), "{key}");
         }
     }
 
