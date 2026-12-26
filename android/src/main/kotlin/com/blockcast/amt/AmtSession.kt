@@ -89,6 +89,13 @@ class AmtSession @JvmOverloads constructor(
     private var discovered = false
     private var updatesSent = 0L
     private var lastRefreshAt = 0L
+    /**
+     * The Request awaiting its Query. Every join and refresh resends it as is: a new one
+     * has a new nonce, so the Query answering this one would be refused.
+     */
+    private var pendingRequest: ByteArray? = null
+    /** [join] calls waiting for a Query. */
+    private var joining = 0
     private val channels = LinkedHashSet<SsmChannel>()
 
     /** Datagrams the gateway refused since [open]: stale nonce, malformed, or wrong state. Diagnostics only. */
@@ -128,6 +135,7 @@ class AmtSession @JvmOverloads constructor(
         lock.withLock {
             check(gateway == null) { "session is already open" }
             val gw = AmtGateway.create(checkNotNull(address.hostAddress), relayPort)
+            pendingRequest = null
             val s = DatagramSocket()
             try {
                 if (receiveBufferBytes > 0) s.receiveBufferSize = receiveBufferBytes
@@ -169,25 +177,31 @@ class AmtSession @JvmOverloads constructor(
      */
     @Throws(IOException::class)
     fun join(channel: SsmChannel) {
+        var added = false
         val before = lock.withLock {
             if (gateway == null) throw AmtException(AmtError.INVALID_STATE, "session is not open")
-            channels += channel
+            added = channels.add(channel)
+            joining++
             updatesSent
         }
+        var joined = false
         try {
             exchange(
                 what = "membership for $channel",
-                send = { gw ->
-                    // Bootstrap retransmit: a Request from REQUESTING is refused, so start over.
-                    // From ACTIVE the Request reuses the tunnel nonce and needs no reset.
-                    if (gw.state == AmtGateway.State.REQUESTING) gw.reset()
-                    gw.requestMembership()
-                },
+                send = ::request,
                 done = { updatesSent > before },
             )
-        } catch (e: Exception) {
-            lock.withLock { channels -= channel }
-            throw e
+            joined = true
+        } finally {
+            lock.withLock {
+                joining--
+                if (!joined) {
+                    // A channel joined earlier stays joined.
+                    if (added) channels -= channel
+                    // No join waits any longer: the next Request starts a new query process.
+                    if (joining == 0) pendingRequest = null
+                }
+            }
         }
     }
 
@@ -206,6 +220,7 @@ class AmtSession @JvmOverloads constructor(
             val gw = gateway ?: return
             if (gw.state == AmtGateway.State.ACTIVE) gw.sendTeardown()?.let(::sendToRelay)
             channels.clear()
+            pendingRequest = null
             gw.reset()
         }
     }
@@ -307,6 +322,7 @@ class AmtSession @JvmOverloads constructor(
 
                 AmtWire.MEMBERSHIP_QUERY -> {
                     gw.handleQuery(datagram)
+                    pendingRequest = null
                     if (channels.isEmpty()) {
                         // A Query for a join that was since abandoned: nothing to report.
                         gw.reset()
@@ -332,17 +348,24 @@ class AmtSession @JvmOverloads constructor(
     }
 
     /**
-     * Refresh the tunnel when due (section 5.2.3.4.3). Caller holds [lock]. A Request from
-     * ACTIVE reuses the tunnel nonce; the Query it draws is answered in [dispatch]. A lost
-     * refresh is retried one interval later, so the interval must be a fraction of the
-     * relay's membership timer.
+     * Refresh the tunnel when due (section 5.2.3.4.3). Caller holds [lock]. The Query the
+     * Request draws is answered in [dispatch]. A lost refresh is retried one interval
+     * later, so the interval must be a fraction of the relay's membership timer.
+     * A Request still unanswered is resent, not replaced.
      */
     private fun tick() {
         val gw = gateway ?: return
         if (channels.isEmpty() || gw.state != AmtGateway.State.ACTIVE) return
         if (System.nanoTime() - lastRefreshAt < refreshNanos) return
         lastRefreshAt = System.nanoTime()
-        sendToRelay(gw.requestMembership())
+        sendToRelay(request(gw))
+    }
+
+    /** [pendingRequest], built if none is waiting. Caller holds [lock]. */
+    private fun request(gw: AmtGateway): ByteArray = pendingRequest ?: run {
+        // A Request from REQUESTING is refused, so start over.
+        if (gw.state == AmtGateway.State.REQUESTING) gw.reset()
+        gw.requestMembership().also { pendingRequest = it }
     }
 
     /** Dotted-quad text for the native builders, which take strings. */

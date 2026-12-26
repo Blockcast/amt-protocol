@@ -104,11 +104,13 @@ pub struct AmtGateway<P: Platform> {
     /// Discovery nonce (used in Discovery/Advertisement exchange)
     discovery_nonce: Option<u32>,
 
-    /// Request nonce (used in Request/Query/Update/Data exchanges)
+    /// Nonce of the latest Request: the only one a Membership Query may echo.
     request_nonce: Option<u32>,
 
-    /// Response MAC from Membership Query
-    /// Used in subsequent Update, Data, and Teardown messages
+    /// Request Nonce and Response MAC of the last Membership Query accepted,
+    /// which Membership Updates copy (RFC 7450 §5.2.3.6). The nonce differs
+    /// from `request_nonce` while a newer Request is unanswered.
+    response_nonce: Option<u32>,
     response_mac: Option<[u8; 6]>,
 
     /// Gateway Address fields of the Membership Query that supplied
@@ -144,6 +146,7 @@ impl<P: Platform> AmtGateway<P> {
             config,
             discovery_nonce: None,
             request_nonce: None,
+            response_nonce: None,
             response_mac: None,
             gateway_address: None,
             last_update_query: None,
@@ -241,8 +244,8 @@ impl<P: Platform> AmtGateway<P> {
     ///
     /// Valid in two states, which differ in more than the guard:
     ///
-    /// * `Idle` — bootstrap. Mints a fresh request nonce and moves to
-    ///   `Requesting` to await the relay's Membership Query.
+    /// * `Idle` — bootstrap. Moves to `Requesting` to await the relay's
+    ///   Membership Query.
     /// * `Active` — keepalive re-Request, continuing the query cycle of
     ///   RFC 7450 §4.2.1.2 on a live tunnel. This is the other half of
     ///   `handle_query` accepting `Active`: a Query can only arrive while
@@ -254,30 +257,12 @@ impl<P: Platform> AmtGateway<P> {
     /// `keepaliveLoop` drives it through `amt_gateway_request_membership`,
     /// which is what BLO-28805 needed.
     ///
-    /// # Nonce reuse here is a deliberate deviation, not what the RFC says
-    ///
-    /// On the keepalive path the nonce is **reused**. The RFC asks for the
-    /// opposite — §5.2.3.5.6: *"A new nonce MUST be generated each time the
-    /// gateway starts the membership query process. The same nonce SHOULD be
-    /// used when retransmitting a Request message."* The retransmission-only
-    /// carve-out is the tell: it would be redundant if reuse were correct for
-    /// every later Request. §4.2.1.2 agrees, calling the query timer firing
-    /// the start of a *new* Request/Query exchange. (An earlier version of
-    /// this comment cited §4.2.1.2's *"this query cycle may continue
-    /// indefinitely once started"* as licensing reuse. It does not — that
-    /// sentence is about the cycle persisting, not about nonce identity.)
-    ///
-    /// We deviate because `request_nonce` is a single slot with two readers:
-    /// `handle_query` matches the incoming Query against it, and
-    /// `send_update` stamps outgoing Updates with it. (A Teardown copies the
-    /// nonce the last Update carried, recorded in `last_update_query`, so it
-    /// is unaffected by what the slot holds.) §4.2.1.2 step 5 and §5.2.3.5.4
-    /// require an Update to carry the nonce/MAC of the *last Membership Query
-    /// received*, so minting here would invalidate any Update built between
-    /// this Request and the Query answering it. Reuse is the lesser wrong
-    /// until the field is split into a pending request nonce (matched by
-    /// `handle_query`) plus the last-received Query's nonce/MAC pair that
-    /// Updates keep using. That split is the real fix, tracked in BLO-29418.
+    /// Every call mints a new nonce, as §5.2.3.5.6 requires for each new
+    /// membership query process, so a late answer to an older Request is
+    /// refused. To retransmit a Request, resend the same bytes rather than
+    /// calling this again. Updates and Teardowns keep the nonce and MAC of the
+    /// last Query until the new one arrives (§5.2.3.6). A relay that accepts
+    /// only the latest Request's pair drops what is sent in that window.
     ///
     /// # Data during the round trip
     ///
@@ -293,7 +278,7 @@ impl<P: Platform> AmtGateway<P> {
     ///
     /// `p_flag` is applied unconditionally, including from `Active`, so an
     /// embedder can flip the requested inner protocol (IGMPv3 to MLDv2, or
-    /// back) mid-tunnel while the nonce and MAC stay fixed. §5.2.3.5.4
+    /// back) mid-tunnel. RFC 7450 §5.2.3.5.4
     /// expects a Query's encapsulated protocol to match the P flag of the
     /// Request it answers, so that is an odd wire state. `subscription`
     /// derives `want_mld` from the relay family and cannot reach it; direct
@@ -307,18 +292,11 @@ impl<P: Platform> AmtGateway<P> {
             return Err(AmtError::InvalidState);
         }
 
-        let nonce = if self.state == GatewayState::Active {
-            // Keepalive: reuse the tunnel's nonce and stay Active. Reuse is a
-            // deliberate deviation from §5.2.3.5.6 forced by this being a
-            // single nonce slot -- see the doc comment, and BLO-29418.
-            self.request_nonce.ok_or(AmtError::InvalidState)?
-        } else {
-            // Bootstrap: mint a nonce and wait for the Query.
-            let nonce = generate_nonce(self.platform.as_ref());
-            self.request_nonce = Some(nonce);
+        let nonce = generate_nonce(self.platform.as_ref());
+        self.request_nonce = Some(nonce);
+        if self.state == GatewayState::Idle {
             self.state = GatewayState::Requesting;
-            nonce
-        };
+        }
         self.p_flag = p_flag;
 
         Ok(AmtMessage::Request {
@@ -370,7 +348,8 @@ impl<P: Platform> AmtGateway<P> {
         self.platform
             .log_info("[AMT handle_query] ✅ Nonce validated");
 
-        // Store response MAC for future messages
+        // Store the pair for future messages
+        self.response_nonce = Some(request_nonce);
         self.response_mac = Some(response_mac);
         self.gateway_address = gateway_address;
         self.state = GatewayState::Querying;
@@ -390,7 +369,7 @@ impl<P: Platform> AmtGateway<P> {
             return Err(AmtError::InvalidState);
         }
 
-        let request_nonce = self.request_nonce.ok_or(AmtError::InvalidState)?;
+        let request_nonce = self.response_nonce.ok_or(AmtError::InvalidState)?;
         let response_mac = self.response_mac.ok_or(AmtError::NoResponseMac)?;
 
         // This Query now provides the MAC for the last Update sent: from here
@@ -542,6 +521,7 @@ impl<P: Platform> AmtGateway<P> {
         self.state = GatewayState::Idle;
         self.discovery_nonce = None;
         self.request_nonce = None;
+        self.response_nonce = None;
         self.response_mac = None;
         self.gateway_address = None;
         self.last_update_query = None;
@@ -590,6 +570,14 @@ mod tests {
         gw.send_update(vec![0x22]).unwrap();
         assert_eq!(gw.state(), GatewayState::Active);
         request_nonce
+    }
+
+    /// Sends a keepalive Request and returns its nonce.
+    fn keepalive(gw: &mut AmtGateway<TestPlatform>) -> u32 {
+        match gw.request_membership(false).unwrap() {
+            AmtMessage::Request { request_nonce, .. } => request_nonce,
+            other => panic!("Expected Request, got {other:?}"),
+        }
     }
 
     #[test]
@@ -808,7 +796,7 @@ mod tests {
     /// reachable, so this covers the other half of
     /// `test_active_membership_query_refreshes_response_state`.
     #[test]
-    fn test_keepalive_request_from_active_reuses_nonce_and_keeps_data_flowing() {
+    fn test_keepalive_request_from_active_mints_nonce_and_keeps_data_flowing() {
         let mut gw = AmtGateway::new(test_config(), test_platform());
 
         let discovery = gw.start_discovery().unwrap();
@@ -829,21 +817,18 @@ mod tests {
         gw.send_update(vec![0x22]).unwrap();
         assert_eq!(gw.state(), GatewayState::Active);
 
-        // The keepalive re-Request itself: permitted from Active, carries the
-        // tunnel's existing nonce, and does NOT drop back to Requesting.
-        let keepalive = gw.request_membership(false).unwrap();
-        match keepalive {
-            AmtMessage::Request {
-                request_nonce: nonce,
-                ..
-            } => {
-                assert_eq!(
-                    nonce, request_nonce,
-                    "keepalive Request must reuse the tunnel nonce"
-                );
-            }
+        // The keepalive re-Request itself: permitted from Active, carries a new
+        // nonce, and does NOT drop back to Requesting.
+        let superseded = match gw.request_membership(false).unwrap() {
+            AmtMessage::Request { request_nonce, .. } => request_nonce,
             _ => panic!("Expected Request for keepalive"),
-        }
+        };
+        let keepalive_nonce = match gw.request_membership(false).unwrap() {
+            AmtMessage::Request { request_nonce, .. } => request_nonce,
+            _ => panic!("Expected Request for keepalive"),
+        };
+        assert_ne!(superseded, request_nonce, "a new nonce per Request");
+        assert_ne!(keepalive_nonce, superseded, "a new nonce per Request");
         assert_eq!(
             gw.state(),
             GatewayState::Active,
@@ -856,10 +841,23 @@ mod tests {
         let payload = vec![0xAA, 0xBB];
         assert_eq!(gw.handle_data(payload.clone()).unwrap(), payload);
 
-        // The relay answers the keepalive with a Query bearing the same nonce
-        // and a refreshed MAC, and the cycle continues.
+        // Until the Query, an Update copies the last Query's pair.
+        assert!(matches!(
+            gw.send_update(vec![0x33]).unwrap(),
+            AmtMessage::MembershipUpdate { request_nonce: nonce, response_mac, .. }
+                if nonce == request_nonce && response_mac == [1, 2, 3, 4, 5, 6]
+        ));
+
+        // A late answer to the superseded Request changes nothing.
         let refreshed_mac = [9, 8, 7, 6, 5, 4];
-        gw.handle_query(request_nonce, refreshed_mac, vec![0x33], None)
+        for stale in [superseded, request_nonce] {
+            assert!(matches!(
+                gw.handle_query(stale, refreshed_mac, vec![0x33], None),
+                Err(AmtError::InvalidNonce)
+            ));
+        }
+
+        gw.handle_query(keepalive_nonce, refreshed_mac, vec![0x33], None)
             .unwrap();
         assert_eq!(gw.state(), GatewayState::Querying);
 
@@ -871,7 +869,7 @@ mod tests {
                 response_mac,
                 ..
             } => {
-                assert_eq!(nonce, request_nonce);
+                assert_eq!(nonce, keepalive_nonce);
                 assert_eq!(response_mac, refreshed_mac);
             }
             _ => panic!("Expected MembershipUpdate"),
@@ -1060,13 +1058,13 @@ mod tests {
     #[test]
     fn teardown_copies_the_query_behind_the_last_update() {
         let mut gw = AmtGateway::new(test_config(), test_platform());
-        let request_nonce = drive_to_active(
+        drive_to_active(
             &mut gw,
             [1, 2, 3, 4, 5, 6],
             Some(relay_observed("203.0.113.9:40001")),
         );
 
-        gw.request_membership(false).unwrap();
+        let request_nonce = keepalive(&mut gw);
         let rebound = relay_observed("[2001:db8::9]:40002");
         let refreshed_mac = [6, 5, 4, 3, 2, 1];
         gw.handle_query(request_nonce, refreshed_mac, vec![0x33], Some(rebound))
@@ -1135,13 +1133,13 @@ mod tests {
     #[test]
     fn a_query_without_gateway_address_clears_the_previous_one() {
         let mut gw = AmtGateway::new(test_config(), test_platform());
-        let request_nonce = drive_to_active(
+        drive_to_active(
             &mut gw,
             [1, 2, 3, 4, 5, 6],
             Some(relay_observed("203.0.113.9:40001")),
         );
 
-        gw.request_membership(false).unwrap();
+        let request_nonce = keepalive(&mut gw);
         gw.handle_query(request_nonce, [6, 5, 4, 3, 2, 1], vec![0x33], None)
             .unwrap();
         gw.send_update(vec![0x44]).unwrap();
@@ -1169,9 +1167,9 @@ mod tests {
             let request_nonce = drive_to_active(&mut gw, tunnel_mac, Some(tunnel));
             assert_eq!(gw.rebind_teardown(), None, "no Query has reported a move");
 
-            gw.request_membership(false).unwrap();
+            let moved_nonce = keepalive(&mut gw);
             let moved_mac = [6, 5, 4, 3, 2, 1];
-            gw.handle_query(request_nonce, moved_mac, vec![0x33], Some(moved))
+            gw.handle_query(moved_nonce, moved_mac, vec![0x33], Some(moved))
                 .unwrap();
 
             let owed = Some(AmtMessage::Teardown {
@@ -1211,9 +1209,9 @@ mod tests {
             (Some(endpoint), None),
         ] {
             let mut gw = AmtGateway::new(test_config(), test_platform());
-            let request_nonce = drive_to_active(&mut gw, [1, 2, 3, 4, 5, 6], before);
+            drive_to_active(&mut gw, [1, 2, 3, 4, 5, 6], before);
 
-            gw.request_membership(false).unwrap();
+            let request_nonce = keepalive(&mut gw);
             gw.handle_query(request_nonce, [6, 5, 4, 3, 2, 1], vec![0x33], after)
                 .unwrap();
             assert_eq!(gw.rebind_teardown(), None, "{before:?} then {after:?}");
