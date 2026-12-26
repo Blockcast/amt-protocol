@@ -94,6 +94,8 @@ class AmtSession @JvmOverloads constructor(
      * has a new nonce, so the Query answering this one would be refused.
      */
     private var pendingRequest: ByteArray? = null
+    /** [join] calls waiting for a Query. */
+    private var joining = 0
     private val channels = LinkedHashSet<SsmChannel>()
 
     /** Datagrams the gateway refused since [open]: stale nonce, malformed, or wrong state. Diagnostics only. */
@@ -179,18 +181,27 @@ class AmtSession @JvmOverloads constructor(
         val before = lock.withLock {
             if (gateway == null) throw AmtException(AmtError.INVALID_STATE, "session is not open")
             added = channels.add(channel)
+            joining++
             updatesSent
         }
+        var joined = false
         try {
             exchange(
                 what = "membership for $channel",
                 send = ::request,
                 done = { updatesSent > before },
             )
-        } catch (e: Exception) {
-            // A channel joined earlier stays joined.
-            if (added) lock.withLock { channels -= channel }
-            throw e
+            joined = true
+        } finally {
+            lock.withLock {
+                joining--
+                if (!joined) {
+                    // A channel joined earlier stays joined.
+                    if (added) channels -= channel
+                    // No join waits any longer: the next Request starts a new query process.
+                    if (joining == 0) pendingRequest = null
+                }
+            }
         }
     }
 

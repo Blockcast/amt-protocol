@@ -1,5 +1,8 @@
 package com.blockcast.amt
 
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
@@ -8,6 +11,7 @@ import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.SocketException
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 
@@ -37,6 +41,7 @@ class AmtSessionTest {
                 Thread.sleep(1_500)
                 assertTrue("no data reached the listener", received.get() > 100)
                 assertTrue("no refresh Request while data flowed: ${relay.requests.get()}", relay.requests.get() >= 3)
+                assertTrue("answered refreshes reused a nonce", relay.nonces.toSet().size >= 3)
             }
         }
     }
@@ -65,6 +70,27 @@ class AmtSessionTest {
         }
     }
 
+    @Test
+    fun aFailedReJoinKeepsTheChannel() {
+        assumeTrue("host libamt_protocol.so not given (-PamtNativeDir)", System.getProperty("amt.nativeDir") != null)
+        FakeRelay().use { relay ->
+            val listener = object : AmtSession.Listener {
+                override fun onPacket(ipPacket: ByteArray) {}
+            }
+            AmtSession("127.0.0.1", listener, relayPort = relay.port, replyTimeoutMillis = 100).use { session ->
+                session.open()
+                val channel = SsmChannel("203.0.113.9", "232.1.1.1")
+                session.join(channel)
+                relay.answerRequests = false
+                assertThrows(AmtException::class.java) { session.join(channel) }
+                assertEquals(setOf(channel), session.joinedChannels)
+                val abandoned = relay.nonces.last()
+                assertThrows(AmtException::class.java) { session.join(channel) }
+                assertNotEquals("the abandoned Request was resent", abandoned, relay.nonces.last())
+            }
+        }
+    }
+
     /** Advertisement, Query, then Multicast Data every 5 ms once an Update arrives (RFC 7450 section 5.1). */
     private class FakeRelay : AutoCloseable {
         private val socket = DatagramSocket(0, InetAddress.getLoopbackAddress())
@@ -73,6 +99,12 @@ class AmtSessionTest {
 
         @Volatile
         var queryDelayMillis = 0L
+
+        @Volatile
+        var answerRequests = true
+
+        /** The nonce of every Request received. */
+        val nonces = CopyOnWriteArrayList<List<Byte>>()
 
         @Volatile
         private var gateway: InetSocketAddress? = null
@@ -93,9 +125,10 @@ class AmtSessionTest {
                         1 -> byteArrayOf(2, 0, 0, 0) + nonce + byteArrayOf(127, 0, 0, 1)
                         3 -> {
                             requests.incrementAndGet()
+                            nonces += nonce.toList()
                             Thread.sleep(queryDelayMillis)
                             // Type, flags, Response MAC, Request Nonce, then an opaque query.
-                            byteArrayOf(4, 0, 1, 2, 3, 4, 5, 6) + nonce + ByteArray(8)
+                            if (answerRequests) byteArrayOf(4, 0, 1, 2, 3, 4, 5, 6) + nonce + ByteArray(8) else null
                         }
                         5 -> {
                             gateway = packet.socketAddress as InetSocketAddress
