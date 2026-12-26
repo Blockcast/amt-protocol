@@ -189,7 +189,8 @@ impl AsyncAmtGateway {
     }
 
     /// Initiate graceful shutdown. Waits for the runtime task to finish, which
-    /// first sends any leave retransmission still owed, taking at most
+    /// first sends any leave retransmission still owed: at once if the relay
+    /// takes a Teardown, else on schedule, taking at most
     /// [`UNSOLICITED_REPORT_INTERVAL_MS`] longer.
     /// Returns `Err(...)` if a fatal runtime error was observed during the
     /// lifetime of this gateway.
@@ -413,7 +414,9 @@ async fn run_task(
 
         // A relay without Teardown support needs the owed leaves. They only go
         // out while Active, hence the time limit.
-        if shutdown_by.is_some_and(|by| !mgr.owes_leave() || Instant::now() >= by) {
+        if shutdown_by
+            .is_some_and(|by| !mgr.leave_holds_shutdown().unwrap_or(false) || Instant::now() >= by)
+        {
             shutdown_by = None;
             if let Err(e) = mgr.shutdown(now_ms_local()) {
                 if let Some(ack) = shutdown_ack.take() {

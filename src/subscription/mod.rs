@@ -651,10 +651,17 @@ impl<P: Platform> SubscriptionManager<P> {
         Ok(())
     }
 
-    /// A leave retransmission is still owed. It only goes out while Active.
+    /// Whether shutdown must still wait for an owed leave retransmission,
+    /// which only goes out while Active. A relay that takes the Teardown gets
+    /// the owed leaves now instead.
     #[cfg(feature = "native")]
-    pub(crate) fn owes_leave(&self) -> bool {
-        !self.leave_retransmissions.is_empty()
+    pub(crate) fn leave_holds_shutdown(&mut self) -> Result<bool> {
+        if self.inner.state() == GatewayState::Active && self.inner.takes_teardown() {
+            for (key, _) in std::mem::take(&mut self.leave_retransmissions) {
+                self.transmit_leave(&key)?;
+            }
+        }
+        Ok(!self.leave_retransmissions.is_empty())
     }
 
     /// Queue the Update that leaves `key`, built from the groups still joined.
@@ -855,7 +862,7 @@ impl<P: Platform> SubscriptionManager<P> {
     /// A pending leave retransmission is dropped, as the IWA gateway drops it on
     /// destroy: the Teardown ends every membership of the tunnel. Against a
     /// relay without Teardown support the first leave is then the only one.
-    /// `AsyncAmtGateway::shutdown` therefore waits for it before calling this.
+    /// `AsyncAmtGateway::shutdown` therefore sends it before calling this.
     pub fn shutdown(&mut self, _now_ms: u64) -> Result<()> {
         self.shutting_down = true;
         if self.inner.state() == GatewayState::Active {
@@ -1497,6 +1504,25 @@ mod tests {
         m.subscribe(asm("232.0.0.1"), 1401).unwrap();
         drain(&mut m);
         assert!(updates_within_interval(&mut m, 1401).is_empty());
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn an_owed_leave_holds_shutdown_only_without_teardown_support() {
+        let key = ssm("232.0.0.1", "10.0.0.1");
+
+        let mut m = joined();
+        m.unsubscribe(&key, 1400).unwrap();
+        drain(&mut m);
+        assert!(!m.leave_holds_shutdown().unwrap());
+        assert_eq!(sent_types(&drain(&mut m)), [0x05], "the leave, at once");
+
+        let mut m = mgr();
+        drive_to_active_via(&mut m, key.clone(), None);
+        m.unsubscribe(&key, 1400).unwrap();
+        drain(&mut m);
+        assert!(m.leave_holds_shutdown().unwrap());
+        assert!(drain(&mut m).is_empty());
     }
 
     #[test]
