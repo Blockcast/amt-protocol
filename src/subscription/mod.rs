@@ -67,6 +67,11 @@ pub struct SubscriptionManager<P: Platform> {
     discovery_timeout_ms: u64,
     request_timeout_ms: u64,
     discovery_retries: u32,
+    /// Retransmissions of the outstanding Request (`rfc7450_retransmit` only).
+    request_retries: u32,
+    /// The Discovery or Request last sent, which an RFC 7450 retransmission
+    /// resends byte for byte.
+    handshake_message: Vec<u8>,
     /// Relay Discovery restarts caused by unanswered Requests since the last
     /// Membership Query was accepted; see `MAX_DISCOVERY_RESTARTS`. Unlike
     /// `discovery_retries`, an Advertisement does not reset it: in the failure
@@ -128,6 +133,8 @@ impl<P: Platform> SubscriptionManager<P> {
             discovery_timeout_ms: DISCOVERY_TIMEOUT_MS,
             request_timeout_ms: REQUEST_TIMEOUT_MS,
             discovery_retries: 0,
+            request_retries: 0,
+            handshake_message: Vec::new(),
             discovery_restarts: 0,
             robustness: None,
             report_retransmissions: 0,
@@ -230,17 +237,22 @@ impl<P: Platform> SubscriptionManager<P> {
     }
 
     fn start_discovery(&mut self, now_ms: u64) -> Result<()> {
-        let msg = self.inner.start_discovery()?;
+        self.handshake_message = self.inner.start_discovery()?.encode();
+        self.transmit_handshake_message()?;
+        self.last_discovery_at_ms = Some(now_ms);
+        self.discovery_timeout_ms =
+            self.draw_timeout_ms(self.discovery_retries, DISCOVERY_TIMEOUT_MS);
+        Ok(())
+    }
+
+    fn transmit_handshake_message(&mut self) -> Result<()> {
         let relay = self.inner.relay_address().ok_or(AmtError::InvalidState)?;
         self.out_queue.push_back(Event::Transmit {
             dst: relay,
             port: self.inner.relay_port(),
-            payload: msg.encode(),
+            payload: self.handshake_message.clone(),
             keepalive: false,
         });
-        self.last_discovery_at_ms = Some(now_ms);
-        self.discovery_timeout_ms =
-            self.draw_timeout_ms(self.discovery_retries, DISCOVERY_TIMEOUT_MS);
         Ok(())
     }
 
@@ -449,14 +461,9 @@ impl<P: Platform> SubscriptionManager<P> {
         // makes the relay emit a Query the gateway can't reconcile with its
         // configured group/source, surfacing as QueryFailed.
         let want_mld = matches!(self.inner.relay_address(), Some(IpAddr::V6(_)));
-        let msg = self.inner.request_membership(want_mld)?;
-        let relay = self.inner.relay_address().ok_or(AmtError::InvalidState)?;
-        self.out_queue.push_back(Event::Transmit {
-            dst: relay,
-            port: self.inner.relay_port(),
-            payload: msg.encode(),
-            keepalive: false,
-        });
+        self.handshake_message = self.inner.request_membership(want_mld)?.encode();
+        self.transmit_handshake_message()?;
+        self.request_retries = 0;
         self.last_request_at_ms = Some(now_ms);
         self.request_timeout_ms = self.draw_timeout_ms(self.discovery_restarts, REQUEST_TIMEOUT_MS);
         Ok(())
@@ -726,10 +733,19 @@ impl<P: Platform> SubscriptionManager<P> {
             if let Some(t) = self.last_discovery_at_ms {
                 if now_ms.saturating_sub(t) >= self.discovery_timeout_ms {
                     if self.discovery_retries < self.max_retransmissions() {
-                        // Re-send by resetting the inner gateway to Idle then starting again.
-                        self.inner.reset();
                         self.discovery_retries += 1;
-                        self.start_discovery(now_ms)?;
+                        if self.cfg.rfc7450_retransmit {
+                            // §5.2.3.4.5: the same nonce, so an Advertisement
+                            // answering an earlier transmission still counts.
+                            self.transmit_handshake_message()?;
+                            self.last_discovery_at_ms = Some(now_ms);
+                            self.discovery_timeout_ms =
+                                self.draw_timeout_ms(self.discovery_retries, DISCOVERY_TIMEOUT_MS);
+                        } else {
+                            // Start over, with a new nonce.
+                            self.inner.reset();
+                            self.start_discovery(now_ms)?;
+                        }
                         return Ok(());
                     } else {
                         self.inner.reset();
@@ -759,6 +775,24 @@ impl<P: Platform> SubscriptionManager<P> {
         if self.inner.state() == GatewayState::Requesting {
             if let Some(t) = self.last_request_at_ms {
                 if now_ms.saturating_sub(t) >= self.request_timeout_ms {
+                    // §5.2.3.5.3: with RFC 7450 timers the saved Request is
+                    // retransmitted, so a late Query still counts. The caller
+                    // chooses what follows: rediscovery, or another relay.
+                    if self.cfg.rfc7450_retransmit {
+                        if self.request_retries < self.max_retransmissions() {
+                            self.request_retries += 1;
+                            self.transmit_handshake_message()?;
+                            self.last_request_at_ms = Some(now_ms);
+                            self.request_timeout_ms =
+                                self.draw_timeout_ms(self.request_retries, REQUEST_TIMEOUT_MS);
+                        } else {
+                            self.inner.reset();
+                            self.last_request_at_ms = None;
+                            self.out_queue
+                                .push_back(Event::Warning(AmtError::QueryFailed));
+                        }
+                        return Ok(());
+                    }
                     self.inner.reset();
                     self.last_request_at_ms = None;
                     if self.discovery_restarts < self.max_retransmissions() {
@@ -2764,6 +2798,52 @@ mod tests {
             }
         }
         assert_eq!((sent, failed), (2, true));
+    }
+
+    #[test]
+    fn rfc7450_retransmits_the_saved_discovery_and_request() {
+        let mut m = mgr_with(|c| {
+            c.rfc7450_retransmit = true;
+            c.handshake_transmissions = 2;
+        });
+        let sent = |m: &mut SubscriptionManager<TestPlatform>| -> Vec<Vec<u8>> {
+            drain(m)
+                .into_iter()
+                .filter_map(|ev| match ev {
+                    Event::Transmit { payload, .. } => Some(payload),
+                    _ => None,
+                })
+                .collect()
+        };
+        m.subscribe(key1(), 0).unwrap();
+        let discovery = sent(&mut m);
+        let mut t = m.next_wakeup_ms().unwrap();
+        m.tick(t).unwrap();
+        assert_eq!(sent(&mut m), discovery, "same bytes, same nonce");
+
+        // A late Advertisement still matches; the Request is resent likewise.
+        let nonce = u32::from_be_bytes(discovery[0][4..8].try_into().unwrap());
+        let advertisement = AmtMessage::RelayAdvertisement {
+            nonce,
+            relay_address: "192.0.2.96".parse().unwrap(),
+        };
+        m.handle_datagram(&advertisement.encode(), t).unwrap();
+        let request = sent(&mut m);
+        assert_eq!(request.len(), 1);
+        t = m.next_wakeup_ms().unwrap();
+        m.tick(t).unwrap();
+        assert_eq!(sent(&mut m), request);
+
+        // Retransmissions spent: the manager gives up without rediscovering.
+        t = m.next_wakeup_ms().unwrap();
+        m.tick(t).unwrap();
+        let events = drain(&mut m);
+        assert!(
+            matches!(events[..], [Event::Warning(AmtError::QueryFailed)]),
+            "{events:?}"
+        );
+        assert_eq!(m.state(), GatewayState::Idle);
+        assert_eq!(m.next_wakeup_ms(), None);
     }
 
     #[test]
