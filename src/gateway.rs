@@ -497,6 +497,13 @@ impl<P: Platform> AmtGateway<P> {
         Ok(teardown)
     }
 
+    /// Whether the relay can accept the Teardown this gateway would send.
+    #[cfg(feature = "native")]
+    pub(crate) fn takes_teardown(&self) -> bool {
+        self.last_update_query
+            .is_some_and(|query| query.gateway_address.is_some())
+    }
+
     /// The Teardown owed once a Membership Query reports a gateway endpoint
     /// other than the one the last Membership Update was sent from (RFC 7450
     /// §5.2.3.7.1), or `None` when none is owed.
