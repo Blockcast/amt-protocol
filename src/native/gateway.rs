@@ -20,7 +20,7 @@ use crate::config::AmtConfig;
 use crate::driad::DriadRelayAddress;
 use crate::error::AmtError;
 use crate::gateway::{GatewayState, GroupKey};
-use crate::messages::MessageType;
+use crate::messages::{AmtMessage, MessageType};
 use crate::subscription::{Event, SubscriptionManager, UNSOLICITED_REPORT_INTERVAL_MS};
 
 /// Public data event: one demultiplexed inner UDP packet.
@@ -386,8 +386,13 @@ async fn run_task(
                                 && buf[..n].first()
                                     == Some(&(MessageType::RelayAdvertisement as u8))) =>
                     {
-                        // Only a Query can be the answer a Request is waiting for.
-                        if buf[..n].first() == Some(&(MessageType::MembershipQuery as u8)) {
+                        // Count only an answer to our Request: any stranger can
+                        // send a Query, but not one with the Request's nonce.
+                        if matches!(
+                            AmtMessage::decode(&buf[..n]),
+                            Ok(AmtMessage::MembershipQuery { request_nonce, .. })
+                                if Some(request_nonce) == mgr.request_nonce()
+                        ) {
                             ignored = Some((ignored.map_or(0, |(count, _)| count) + 1, from));
                         }
                         // Never louder: any stranger can send these.
