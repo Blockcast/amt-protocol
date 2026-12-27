@@ -161,6 +161,24 @@ class AmtSessionTest {
         }
     }
 
+    @Test(timeout = 10_000)
+    fun closeFailsAWaitingJoinWithClosed() {
+        assumeTrue("host libamt_protocol.so not given (-PamtNativeDir)", System.getProperty("amt.nativeDir") != null)
+        FakeRelay().use { relay ->
+            AmtSession("127.0.0.1", silent, relayPort = relay.port).use { session ->
+                session.open()
+                relay.answerRequests = false
+                val (waiting, failure) = joinInBackground(session, SsmChannel("203.0.113.9", "232.1.1.1"))
+                relay.awaitRequests(1)
+                session.close()
+                // Well inside the 3 x 2 s the join would otherwise wait.
+                waiting.join(1_000)
+                assertFalse("join still waiting after close", waiting.isAlive)
+                assertEquals(AmtError.CLOSED, (failure.get() as AmtException).error)
+            }
+        }
+    }
+
     private val silent = object : AmtSession.Listener {
         override fun onPacket(ipPacket: ByteArray) {}
     }

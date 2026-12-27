@@ -75,7 +75,9 @@ pub struct AmtConfig {
 
     /// Space handshake retransmissions per RFC 7450 §5.2.3.4.3 / §5.2.3.5.3
     /// (random in [1 s, min(1 s * 2^retries, 120 s)]) instead of the fixed
-    /// 5 s. Off by default.
+    /// 5 s, resending the same Discovery or Request (same nonce). An unanswered
+    /// handshake Request is then retransmitted and fails with `QueryFailed`,
+    /// instead of restarting discovery. Off by default.
     pub rfc7450_retransmit: bool,
 
     /// What to do with the address a Relay Advertisement carries.

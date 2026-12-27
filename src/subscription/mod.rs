@@ -67,6 +67,11 @@ pub struct SubscriptionManager<P: Platform> {
     discovery_timeout_ms: u64,
     request_timeout_ms: u64,
     discovery_retries: u32,
+    /// Retransmissions of the outstanding Request (`rfc7450_retransmit` only).
+    request_retries: u32,
+    /// The Discovery or Request last sent, which an RFC 7450 retransmission
+    /// resends byte for byte.
+    handshake_message: Vec<u8>,
     /// Relay Discovery restarts caused by unanswered Requests since the last
     /// Membership Query was accepted; see `MAX_DISCOVERY_RESTARTS`. Unlike
     /// `discovery_retries`, an Advertisement does not reset it: in the failure
@@ -85,6 +90,9 @@ pub struct SubscriptionManager<P: Platform> {
     /// [Unsolicited Report Interval])" (RFC 3376 §5.1, RFC 3810 §6.1).
     report_retransmissions: u8,
     next_report_retransmission_ms: Option<u64>,
+    /// Leaves still owed their one retransmission, with when it is due. A
+    /// current-state report cannot stand in for a lost leave.
+    leave_retransmissions: Vec<(GroupKey, u64)>,
     /// Draws the retransmission delays; the inner gateway draws its nonces from
     /// the same source.
     platform: Arc<P>,
@@ -125,10 +133,13 @@ impl<P: Platform> SubscriptionManager<P> {
             discovery_timeout_ms: DISCOVERY_TIMEOUT_MS,
             request_timeout_ms: REQUEST_TIMEOUT_MS,
             discovery_retries: 0,
+            request_retries: 0,
+            handshake_message: Vec::new(),
             discovery_restarts: 0,
             robustness: None,
             report_retransmissions: 0,
             next_report_retransmission_ms: None,
+            leave_retransmissions: Vec::new(),
             platform,
             out_queue: VecDeque::new(),
             shutting_down: false,
@@ -182,8 +193,10 @@ impl<P: Platform> SubscriptionManager<P> {
             if self.groups.len() + self.pending.len() >= MAX_GROUPS_PER_TUNNEL {
                 return Err(AmtError::TunnelFull);
             }
-            self.pending.push_back(key);
+            self.pending.push_back(key.clone());
         }
+        // A leave retransmitted after this join would undo it.
+        self.leave_retransmissions.retain(|(k, _)| k != &key);
         match self.inner.state() {
             GatewayState::Idle => self.start_discovery(now_ms)?,
             GatewayState::Discovering | GatewayState::Requesting | GatewayState::Querying => { /* queued; handshake in flight */
@@ -224,17 +237,22 @@ impl<P: Platform> SubscriptionManager<P> {
     }
 
     fn start_discovery(&mut self, now_ms: u64) -> Result<()> {
-        let msg = self.inner.start_discovery()?;
+        self.handshake_message = self.inner.start_discovery()?.encode();
+        self.transmit_handshake_message()?;
+        self.last_discovery_at_ms = Some(now_ms);
+        self.discovery_timeout_ms =
+            self.draw_timeout_ms(self.discovery_retries, DISCOVERY_TIMEOUT_MS);
+        Ok(())
+    }
+
+    fn transmit_handshake_message(&mut self) -> Result<()> {
         let relay = self.inner.relay_address().ok_or(AmtError::InvalidState)?;
         self.out_queue.push_back(Event::Transmit {
             dst: relay,
             port: self.inner.relay_port(),
-            payload: msg.encode(),
+            payload: self.handshake_message.clone(),
             keepalive: false,
         });
-        self.last_discovery_at_ms = Some(now_ms);
-        self.discovery_timeout_ms =
-            self.draw_timeout_ms(self.discovery_retries, DISCOVERY_TIMEOUT_MS);
         Ok(())
     }
 
@@ -443,14 +461,9 @@ impl<P: Platform> SubscriptionManager<P> {
         // makes the relay emit a Query the gateway can't reconcile with its
         // configured group/source, surfacing as QueryFailed.
         let want_mld = matches!(self.inner.relay_address(), Some(IpAddr::V6(_)));
-        let msg = self.inner.request_membership(want_mld)?;
-        let relay = self.inner.relay_address().ok_or(AmtError::InvalidState)?;
-        self.out_queue.push_back(Event::Transmit {
-            dst: relay,
-            port: self.inner.relay_port(),
-            payload: msg.encode(),
-            keepalive: false,
-        });
+        self.handshake_message = self.inner.request_membership(want_mld)?.encode();
+        self.transmit_handshake_message()?;
+        self.request_retries = 0;
         self.last_request_at_ms = Some(now_ms);
         self.request_timeout_ms = self.draw_timeout_ms(self.discovery_restarts, REQUEST_TIMEOUT_MS);
         Ok(())
@@ -612,9 +625,14 @@ impl<P: Platform> SubscriptionManager<P> {
     }
 
     /// Unsubscribe from a (group, source). In Active state, emits an incremental
-    /// BLOCK_OLD_SOURCES Update. In all other states, just removes from groups/pending.
-    /// Unknown keys are a silent no-op.
-    pub fn unsubscribe(&mut self, key: &GroupKey, _now_ms: u64) -> Result<()> {
+    /// leave Update and owes it one retransmission after under
+    /// [`UNSOLICITED_REPORT_INTERVAL_MS`], as the IWA gateway does, whatever the
+    /// relay's QRV. Joining the same (group, source) again drops it; leaving the
+    /// last group does not. A caller that shuts down once no group is left
+    /// therefore ticks until [`Self::next_wakeup_ms`] is `None` first. In all
+    /// other states, just removes from groups/pending. Unknown keys are a silent
+    /// no-op.
+    pub fn unsubscribe(&mut self, key: &GroupKey, now_ms: u64) -> Result<()> {
         if self.shutting_down {
             return Err(AmtError::ShutdownInProgress);
         }
@@ -633,6 +651,29 @@ impl<P: Platform> SubscriptionManager<P> {
         if !was_announced || self.inner.state() != GatewayState::Active {
             return Ok(());
         }
+        if self.transmit_leave(key)? {
+            let due = now_ms + self.report_retransmission_delay_ms();
+            self.leave_retransmissions.push((key.clone(), due));
+        }
+        Ok(())
+    }
+
+    /// Whether shutdown must still wait for an owed leave retransmission,
+    /// which only goes out while Active. A relay that takes the Teardown gets
+    /// the owed leaves now instead.
+    #[cfg(feature = "native")]
+    pub(crate) fn leave_holds_shutdown(&mut self) -> Result<bool> {
+        if self.inner.state() == GatewayState::Active && self.inner.takes_teardown() {
+            for (key, _) in std::mem::take(&mut self.leave_retransmissions) {
+                self.transmit_leave(&key)?;
+            }
+        }
+        Ok(!self.leave_retransmissions.is_empty())
+    }
+
+    /// Queue the Update that leaves `key`, built from the groups still joined.
+    /// `false`: there is nothing to leave.
+    fn transmit_leave(&mut self, key: &GroupKey) -> Result<bool> {
         let relay = self.inner.relay_address().ok_or(AmtError::InvalidState)?;
         let remaining: Vec<Option<IpAddr>> = self
             .groups
@@ -643,7 +684,7 @@ impl<P: Platform> SubscriptionManager<P> {
         if remaining.contains(&None) {
             // An any-source join still holds the group at EXCLUDE {}: there is
             // nothing to leave, and a BLOCK would exclude the source for it.
-            return Ok(());
+            return Ok(false);
         }
         let report = if key.source.is_none() && !remaining.is_empty() {
             // The any-source join left; the group stays joined to the sources.
@@ -663,7 +704,7 @@ impl<P: Platform> SubscriptionManager<P> {
             payload: msg.encode(),
             keepalive: false,
         });
-        Ok(())
+        Ok(true)
     }
 
     fn emit_incremental_allow(&mut self, key: &GroupKey) -> Result<()> {
@@ -692,10 +733,19 @@ impl<P: Platform> SubscriptionManager<P> {
             if let Some(t) = self.last_discovery_at_ms {
                 if now_ms.saturating_sub(t) >= self.discovery_timeout_ms {
                     if self.discovery_retries < self.max_retransmissions() {
-                        // Re-send by resetting the inner gateway to Idle then starting again.
-                        self.inner.reset();
                         self.discovery_retries += 1;
-                        self.start_discovery(now_ms)?;
+                        if self.cfg.rfc7450_retransmit {
+                            // §5.2.3.4.5: the same nonce, so an Advertisement
+                            // answering an earlier transmission still counts.
+                            self.transmit_handshake_message()?;
+                            self.last_discovery_at_ms = Some(now_ms);
+                            self.discovery_timeout_ms =
+                                self.draw_timeout_ms(self.discovery_retries, DISCOVERY_TIMEOUT_MS);
+                        } else {
+                            // Start over, with a new nonce.
+                            self.inner.reset();
+                            self.start_discovery(now_ms)?;
+                        }
                         return Ok(());
                     } else {
                         self.inner.reset();
@@ -725,12 +775,26 @@ impl<P: Platform> SubscriptionManager<P> {
         if self.inner.state() == GatewayState::Requesting {
             if let Some(t) = self.last_request_at_ms {
                 if now_ms.saturating_sub(t) >= self.request_timeout_ms {
+                    // §5.2.3.5.3: with RFC 7450 timers the saved Request is
+                    // retransmitted, so a late Query still counts. The caller
+                    // chooses what follows: rediscovery, or another relay.
+                    let rfc7450 = self.cfg.rfc7450_retransmit;
+                    if rfc7450 && self.request_retries < self.max_retransmissions() {
+                        self.request_retries += 1;
+                        self.transmit_handshake_message()?;
+                        self.last_request_at_ms = Some(now_ms);
+                        self.request_timeout_ms =
+                            self.draw_timeout_ms(self.request_retries, REQUEST_TIMEOUT_MS);
+                        return Ok(());
+                    }
+                    // Back to the configured address: the relay an
+                    // Advertisement named has not answered.
                     self.inner.reset();
+                    self.inner
+                        .set_relay(self.cfg.relay_address, self.cfg.relay_port);
                     self.last_request_at_ms = None;
-                    if self.discovery_restarts < self.max_retransmissions() {
+                    if !rfc7450 && self.discovery_restarts < self.max_retransmissions() {
                         self.discovery_restarts += 1;
-                        self.inner
-                            .set_relay(self.cfg.relay_address, self.cfg.relay_port);
                         self.start_discovery(now_ms)?;
                     } else {
                         self.discovery_restarts = 0;
@@ -741,8 +805,27 @@ impl<P: Platform> SubscriptionManager<P> {
             }
             return Ok(());
         }
-        // 3. The next robustness retransmission of the latest join.
+        // 3. Retransmissions: the unanswered Request, each due leave, then the
+        //    latest join's next one.
         if self.inner.state() == GatewayState::Active {
+            if self
+                .request_retransmission_ms()
+                .is_some_and(|due| now_ms >= due)
+            {
+                self.request_retries += 1;
+                self.transmit_handshake_message()?;
+                self.last_request_at_ms = Some(now_ms);
+                self.request_timeout_ms =
+                    self.draw_timeout_ms(self.request_retries, REQUEST_TIMEOUT_MS);
+            }
+            while let Some(i) = self
+                .leave_retransmissions
+                .iter()
+                .position(|(_, due)| now_ms >= *due)
+            {
+                let (key, _) = self.leave_retransmissions.remove(i);
+                self.transmit_leave(&key)?;
+            }
             if let Some(due) = self.next_report_retransmission_ms {
                 if now_ms >= due {
                     self.retransmit_join_report(now_ms)?;
@@ -764,9 +847,23 @@ impl<P: Platform> SubscriptionManager<P> {
         Ok(())
     }
 
-    /// When the query timer next fires while Active, if it is armed. A lost
-    /// Request or Query re-arms it one interval after the Request, not on
-    /// every tick.
+    /// When the Request still waiting for its Query is next resent while Active
+    /// (RFC 7450 §5.2.3.5.3). Until it is answered, a relay that keeps only the
+    /// latest pair refuses the one our Updates and Teardown still carry.
+    fn request_retransmission_ms(&self) -> Option<u64> {
+        let sent = self.last_request_at_ms?;
+        if self.inner.state() != GatewayState::Active
+            || self.last_query_at_ms >= Some(sent)
+            || self.request_retries >= self.max_retransmissions()
+        {
+            return None;
+        }
+        Some(sent + self.request_timeout_ms)
+    }
+
+    /// When the query timer next fires while Active, if it is armed. Once the
+    /// retransmissions of a lost Request or Query run out, it sends a new
+    /// Request one interval after the last one.
     fn query_timer_deadline_ms(&self) -> Option<u64> {
         if self.inner.state() != GatewayState::Active || self.groups.is_empty() {
             return None;
@@ -796,10 +893,12 @@ impl<P: Platform> SubscriptionManager<P> {
         if let Some(t) = self.query_timer_deadline_ms() {
             candidates.push(t);
         }
+        candidates.extend(self.request_retransmission_ms());
         if self.inner.state() == GatewayState::Active {
             if let Some(t) = self.next_report_retransmission_ms {
                 candidates.push(t);
             }
+            candidates.extend(self.leave_retransmissions.iter().map(|(_, due)| *due));
         }
         candidates.into_iter().min()
     }
@@ -815,6 +914,11 @@ impl<P: Platform> SubscriptionManager<P> {
     /// Teardown, and a Teardown without the Gateway Address fields it
     /// authenticates against could never be accepted (RFC 7450 §5.1.4.5,
     /// §5.3.3.5).
+    ///
+    /// A pending leave retransmission is dropped, as the IWA gateway drops it on
+    /// destroy: the Teardown ends every membership of the tunnel. Against a
+    /// relay without Teardown support the first leave is then the only one.
+    /// `AsyncAmtGateway::shutdown` therefore sends it before calling this.
     pub fn shutdown(&mut self, _now_ms: u64) -> Result<()> {
         self.shutting_down = true;
         if self.inner.state() == GatewayState::Active {
@@ -1381,10 +1485,119 @@ mod tests {
         }
     }
 
-    /// A retransmission is rebuilt when it goes out, so once every group has
-    /// left there is nothing to repeat and nothing is sent or left armed.
+    /// Tick through every timer due within one Unsolicited Report Interval of
+    /// `from`, returning the Updates sent.
+    fn updates_within_interval(
+        m: &mut SubscriptionManager<TestPlatform>,
+        from: u64,
+    ) -> Vec<(AmtMessage, bool)> {
+        let mut sent = Vec::new();
+        while let Some(due) = m
+            .next_wakeup_ms()
+            .filter(|due| *due < from + UNSOLICITED_REPORT_INTERVAL_MS)
+        {
+            m.tick(due).unwrap();
+            sent.extend(updates(&drain(m)));
+        }
+        sent
+    }
+
+    /// A leave is sent once more, without a QRV too, and leaving the last group
+    /// does not cancel it.
     #[test]
-    fn no_retransmission_once_every_group_has_left() {
+    fn a_leave_is_retransmitted_once_even_for_the_last_group() {
+        let mut m = mgr();
+        let key = ssm("232.0.0.1", "10.0.0.1");
+        drive_to_active(&mut m, key.clone());
+        m.unsubscribe(&key, 1400).unwrap();
+        drain(&mut m);
+        let due = m.next_wakeup_ms().expect("the leave is owed again");
+        assert!(due > 1400 && due < 1400 + UNSOLICITED_REPORT_INTERVAL_MS);
+        m.tick(due - 1).unwrap();
+        assert!(drain(&mut m).is_empty(), "early");
+        m.tick(due).unwrap();
+        let sent = updates(&drain(&mut m));
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(!sent[0].1, "not a keep-alive");
+        assert_eq!(report_of(&sent[0].0), report::build_block_v4(&key).unwrap());
+        assert_eq!(m.next_wakeup_ms(), None);
+    }
+
+    #[test]
+    fn every_left_group_is_retransmitted() {
+        let mut m = joined();
+        let keys = [ssm("232.0.0.1", "10.0.0.1"), ssm("232.0.0.2", "10.0.0.1")];
+        m.subscribe(keys[1].clone(), 1300).unwrap();
+        drain(&mut m);
+        for key in &keys {
+            m.unsubscribe(key, 1400).unwrap();
+        }
+        drain(&mut m);
+        let sent = updates_within_interval(&mut m, 1400);
+        let mut reports: Vec<&[u8]> = sent.iter().map(|(u, _)| report_of(u)).collect();
+        reports.sort();
+        let mut blocks = keys.map(|k| report::build_block_v4(&k).unwrap());
+        blocks.sort();
+        assert_eq!(reports, blocks);
+    }
+
+    #[test]
+    fn a_rejoin_drops_the_pending_leave_retransmission() {
+        let mut m = joined();
+        let key = ssm("232.0.0.1", "10.0.0.1");
+        m.unsubscribe(&key, 1400).unwrap();
+        m.subscribe(key, 1401).unwrap();
+        drain(&mut m);
+        assert!(updates_within_interval(&mut m, 1401).is_empty());
+    }
+
+    /// Rebuilt when it goes out: an any-source join made meanwhile holds the
+    /// group, and a BLOCK would exclude the source from it.
+    #[test]
+    fn a_leave_retransmission_never_excludes_a_later_any_source_join() {
+        let mut m = joined();
+        m.unsubscribe(&ssm("232.0.0.1", "10.0.0.1"), 1400).unwrap();
+        m.subscribe(asm("232.0.0.1"), 1401).unwrap();
+        drain(&mut m);
+        assert!(updates_within_interval(&mut m, 1401).is_empty());
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn an_owed_leave_holds_shutdown_only_without_teardown_support() {
+        let key = ssm("232.0.0.1", "10.0.0.1");
+
+        let mut m = joined();
+        m.unsubscribe(&key, 1400).unwrap();
+        drain(&mut m);
+        assert!(!m.leave_holds_shutdown().unwrap());
+        assert_eq!(sent_types(&drain(&mut m)), [0x05], "the leave, at once");
+
+        let mut m = mgr();
+        drive_to_active_via(&mut m, key.clone(), None);
+        m.unsubscribe(&key, 1400).unwrap();
+        drain(&mut m);
+        assert!(m.leave_holds_shutdown().unwrap());
+        assert!(drain(&mut m).is_empty());
+    }
+
+    #[test]
+    fn shutdown_drops_a_pending_leave_retransmission() {
+        let mut m = joined();
+        m.unsubscribe(&ssm("232.0.0.1", "10.0.0.1"), 1400).unwrap();
+        drain(&mut m);
+        m.shutdown(1401).unwrap();
+        assert_eq!(sent_types(&drain(&mut m)), [0x07], "only the Teardown");
+        assert_eq!(m.next_wakeup_ms(), None);
+        m.tick(1400 + UNSOLICITED_REPORT_INTERVAL_MS).unwrap();
+        assert!(drain(&mut m).is_empty());
+    }
+
+    /// The join retransmission repeats a current-state report, so once every
+    /// group has left there is nothing of it to repeat: only the leave's own
+    /// retransmission goes out.
+    #[test]
+    fn no_join_retransmission_once_every_group_has_left() {
         let mut m = mgr();
         let key = ssm("232.0.0.1", "10.0.0.1");
         drive_to_active_querying(
@@ -1393,12 +1606,12 @@ mod tests {
             Some(relay_observed_gateway()),
             query::fixtures::igmpv3_general_query(2),
         );
-        let due = m.next_wakeup_ms().unwrap();
         m.unsubscribe(&key, 1201).unwrap();
         assert_eq!(updates(&drain(&mut m)).len(), 1, "the leave");
+        let sent = updates_within_interval(&mut m, 1201);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(report_of(&sent[0].0), report::build_block_v4(&key).unwrap());
         assert_eq!(m.next_wakeup_ms(), None);
-        m.tick(due).unwrap();
-        assert!(updates(&drain(&mut m)).is_empty());
     }
 
     /// A join while Active is a state change of its own (RFC 3376 §5.1): its
@@ -1957,24 +2170,78 @@ mod tests {
         }
     }
 
-    /// A lost Request (or lost Query) re-arms the timer one interval after the
-    /// Request, rather than resending it on every tick.
+    /// A lost Request (or lost Query) is retransmitted unchanged; once those run
+    /// out, the query timer starts over with a new one.
     #[test]
-    fn an_unanswered_keepalive_request_is_retried_after_one_interval() {
+    fn an_unanswered_keepalive_request_is_retransmitted_then_replaced() {
         let mut m = mgr();
         drive_to_active(&mut m, ssm("232.0.0.1", "10.0.0.1"));
         let ka_ms = (AmtConfig::DEFAULT_KEEPALIVE_SECS as u64) * 1000;
-        m.tick(1200 + ka_ms).unwrap();
-        assert_eq!(sent_types(&drain(&mut m)), vec![0x03]);
-        m.tick(1200 + 2 * ka_ms - 1).unwrap();
-        assert!(drain(&mut m).is_empty());
-        assert_eq!(m.next_wakeup_ms(), Some(1200 + 2 * ka_ms));
-        m.tick(1200 + 2 * ka_ms).unwrap();
-        assert_eq!(sent_types(&drain(&mut m)), vec![0x03]);
+        let request = |m: &mut SubscriptionManager<TestPlatform>, t: u64| {
+            m.tick(t).unwrap();
+            match &drain(m)[..] {
+                [Event::Transmit { payload, .. }] if payload[0] == 0x03 => payload.clone(),
+                other => panic!("{other:?}"),
+            }
+        };
+        let mut t = 1200 + ka_ms;
+        let first = request(&mut m, t);
+        for _ in 0..m.max_retransmissions() {
+            assert_eq!(m.next_wakeup_ms(), Some(t + REQUEST_TIMEOUT_MS));
+            m.tick(t + REQUEST_TIMEOUT_MS - 1).unwrap();
+            assert!(drain(&mut m).is_empty(), "early");
+            t += REQUEST_TIMEOUT_MS;
+            assert_eq!(request(&mut m, t), first);
+        }
+        assert_eq!(m.next_wakeup_ms(), Some(t + ka_ms));
+        assert_ne!(request(&mut m, t + ka_ms), first);
         assert_eq!(
             m.state(),
             GatewayState::Active,
             "data keeps flowing meanwhile"
+        );
+    }
+
+    /// A relay that compares with the latest Request drops a leave sent while
+    /// that Request is unanswered. The retransmission is built after the Query,
+    /// so it carries the new pair.
+    #[test]
+    fn a_leave_sent_while_a_request_is_unanswered_is_repeated_with_the_new_pair() {
+        let mut m = mgr();
+        let key = ssm("232.0.0.1", "10.0.0.1");
+        let old = drive_to_active(&mut m, key.clone());
+        let t = 1200 + (AmtConfig::DEFAULT_KEEPALIVE_SECS as u64) * 1000;
+        m.tick(t).unwrap();
+        let new = match &drain(&mut m)[..] {
+            [Event::Transmit { payload, .. }] => match AmtMessage::decode(payload).unwrap() {
+                AmtMessage::Request { request_nonce, .. } => request_nonce,
+                other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        };
+        assert_ne!(new, old);
+
+        m.unsubscribe(&key, t + 1).unwrap();
+        let first = updates(&drain(&mut m));
+        assert!(
+            matches!(&first[..], [(AmtMessage::MembershipUpdate { request_nonce, .. }, _)]
+                if *request_nonce == old),
+            "{first:?}"
+        );
+
+        m.handle_datagram(&refresh_query(new, [7; 6]), t + 1)
+            .unwrap();
+        drain(&mut m);
+        let repeated = updates_within_interval(&mut m, t + 1);
+        assert_eq!(repeated.len(), 1, "{repeated:?}");
+        assert!(
+            matches!(&repeated[0].0, AmtMessage::MembershipUpdate { request_nonce, response_mac, .. }
+                if *request_nonce == new && *response_mac == [7; 6]),
+            "{repeated:?}"
+        );
+        assert_eq!(
+            report_of(&repeated[0].0),
+            report::build_block_v4(&key).unwrap()
         );
     }
 
@@ -2616,6 +2883,59 @@ mod tests {
             }
         }
         assert_eq!((sent, failed), (2, true));
+    }
+
+    #[test]
+    fn rfc7450_retransmits_the_saved_discovery_and_request() {
+        let mut m = mgr_with(|c| {
+            c.rfc7450_retransmit = true;
+            c.handshake_transmissions = 2;
+        });
+        let sent = |m: &mut SubscriptionManager<TestPlatform>| -> Vec<Vec<u8>> {
+            drain(m)
+                .into_iter()
+                .filter_map(|ev| match ev {
+                    Event::Transmit { payload, .. } => Some(payload),
+                    _ => None,
+                })
+                .collect()
+        };
+        m.subscribe(key1(), 0).unwrap();
+        let discovery = sent(&mut m);
+        let mut t = m.next_wakeup_ms().unwrap();
+        m.tick(t).unwrap();
+        assert_eq!(sent(&mut m), discovery, "same bytes, same nonce");
+
+        // A late Advertisement still matches; the Request is resent likewise.
+        let nonce = u32::from_be_bytes(discovery[0][4..8].try_into().unwrap());
+        let advertisement = AmtMessage::RelayAdvertisement {
+            nonce,
+            relay_address: "192.0.2.200".parse().unwrap(),
+        };
+        m.handle_datagram(&advertisement.encode(), t).unwrap();
+        let request = sent(&mut m);
+        assert_eq!(request.len(), 1);
+        t = m.next_wakeup_ms().unwrap();
+        m.tick(t).unwrap();
+        assert_eq!(sent(&mut m), request);
+
+        // Retransmissions spent: the manager gives up without rediscovering.
+        t = m.next_wakeup_ms().unwrap();
+        m.tick(t).unwrap();
+        let events = drain(&mut m);
+        assert!(
+            matches!(events[..], [Event::Warning(AmtError::QueryFailed)]),
+            "{events:?}"
+        );
+        assert_eq!(m.state(), GatewayState::Idle);
+        assert_eq!(m.next_wakeup_ms(), None);
+
+        // The next attempt asks the configured address, not the advertised one.
+        m.subscribe(key1(), t).unwrap();
+        match &drain(&mut m)[..] {
+            [Event::Transmit { dst, .. }] => assert_eq!(dst.to_string(), "192.0.2.96"),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

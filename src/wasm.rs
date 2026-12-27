@@ -732,7 +732,10 @@ impl JsSubscriptionManager {
     /// Constructor with the handshake knobs the browser caller needs.
     ///
     /// @param handshake_transmissions - Transmissions per Discovery / Request (default 4)
-    /// @param rfc7450_retransmit - Jittered RFC 7450 retransmit timeouts instead of fixed 5 s
+    /// @param rfc7450_retransmit - Jittered RFC 7450 retransmit timeouts instead of fixed 5 s,
+    ///   resending the same Discovery or Request. An unanswered handshake Request then ends in a
+    ///   `QueryFailed` warning with no rediscovery: the manager stays idle until
+    ///   `subscribe` is called again.
     /// @param advertised - "adopt" (default), "ignore" (D=1: Request goes to the configured
     ///   relay) or "validate" (D=0: Request goes to the advertised address if it is a unicast
     ///   address of the relay's family and `address_allowed` returns true for it)
@@ -816,6 +819,8 @@ impl JsSubscriptionManager {
         self.inner.subscribe(key, ms(now_ms)?).map_err(amt_err)
     }
 
+    /// The leave is retransmitted once from `tick`. After leaving the last
+    /// group, tick until `nextWakeupMs` is `undefined` before `shutdown`.
     pub fn unsubscribe(
         &mut self,
         group: &str,
@@ -867,6 +872,18 @@ impl JsSubscriptionManager {
         ] {
             set(&out, key, (value as f64).into());
         }
+        out
+    }
+
+    /// Running totals of Multicast Data the (S,G) filter dropped, as a plain
+    /// object: `foreignGroup` (no subscription names the destination group) and
+    /// `foreignSource` (the group is subscribed, but not from that source).
+    #[wasm_bindgen(getter, js_name = filterDrops)]
+    pub fn filter_drops(&self) -> js_sys::Object {
+        let d = self.inner.filter_drops();
+        let out = js_sys::Object::new();
+        set(&out, "foreignGroup", (d.foreign_group as f64).into());
+        set(&out, "foreignSource", (d.foreign_source as f64).into());
         out
     }
 
@@ -1230,6 +1247,15 @@ mod js_shape_tests {
             "badChecksum",
         ] {
             assert_eq!(get(&stats, key).as_f64(), Some(0.0), "{key}");
+        }
+    }
+
+    #[wasm_bindgen_test]
+    fn filter_drops_is_a_plain_object() {
+        let m = JsSubscriptionManager::new("192.0.2.1", None, None).unwrap();
+        let drops: JsValue = m.filter_drops().into();
+        for key in ["foreignGroup", "foreignSource"] {
+            assert_eq!(get(&drops, key).as_f64(), Some(0.0), "{key}");
         }
     }
 

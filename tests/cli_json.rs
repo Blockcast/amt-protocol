@@ -85,7 +85,7 @@ async fn default_shutdown_sends_leave_then_teardown() {
     let relay = run_verify(&[]).await;
     let types = captured_types(&relay).await;
 
-    assert_eq!(count(&types, MessageType::MembershipUpdate), 2, "{types:?}");
+    assert_eq!(count(&types, MessageType::MembershipUpdate), 3, "{types:?}");
     assert_eq!(count(&types, MessageType::Teardown), 1, "{types:?}");
     assert_eq!(authenticated_teardowns(&relay).await, 1, "{types:?}");
 }
@@ -111,7 +111,7 @@ async fn relay_without_teardown_support_gets_no_teardown() {
     verify_against(&relay, &[]).await;
     let types = captured_types(&relay).await;
 
-    assert_eq!(count(&types, MessageType::MembershipUpdate), 2, "{types:?}");
+    assert_eq!(count(&types, MessageType::MembershipUpdate), 3, "{types:?}");
     assert_eq!(count(&types, MessageType::Teardown), 0, "{types:?}");
 }
 
@@ -244,7 +244,7 @@ async fn timeout_sends_leave_then_teardown() {
     let v: serde_json::Value = serde_json::from_str(stdout.trim()).expect(&stdout);
     assert_eq!(v["outcome"], "timeout");
     let types = captured_types(&relay).await;
-    assert_eq!(count(&types, MessageType::MembershipUpdate), 2, "{types:?}");
+    assert_eq!(count(&types, MessageType::MembershipUpdate), 3, "{types:?}");
     assert_eq!(count(&types, MessageType::Teardown), 1, "{types:?}");
     assert_eq!(authenticated_teardowns(&relay).await, 1, "{types:?}");
 }
@@ -523,7 +523,7 @@ async fn watch_stops_on_a_sigint_that_arrives_while_the_loop_is_busy() {
         .expect("wait for amt-verify");
     assert!(status.success(), "exit code: {status}");
     let types = captured_types(&relay).await;
-    assert_eq!(count(&types, MessageType::MembershipUpdate), 2, "{types:?}");
+    assert_eq!(count(&types, MessageType::MembershipUpdate), 3, "{types:?}");
     assert_eq!(authenticated_teardowns(&relay).await, 1, "{types:?}");
 }
 
@@ -581,8 +581,8 @@ async fn a_lost_join_goes_out_again_and_still_receives() {
     assert_eq!(v["packet_count"], 1, "{v}");
     let types = captured_types(&relay).await;
     assert_eq!(count(&types, MessageType::Request), 1, "{types:?}");
-    // The lost join, the one retransmission QRV 2 owes it, and the leave.
-    assert_eq!(count(&types, MessageType::MembershipUpdate), 3, "{types:?}");
+    // The lost join, the one retransmission QRV 2 owes it, and the leave twice.
+    assert_eq!(count(&types, MessageType::MembershipUpdate), 4, "{types:?}");
 }
 
 /// Run amt-verify in --json mode against `relay` with a deadline of
