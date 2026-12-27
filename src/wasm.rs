@@ -146,6 +146,9 @@ impl JsAmtGateway {
 
     /// Request membership
     ///
+    /// Every call mints a new nonce and a Query answering an earlier one is
+    /// refused, so retransmit by resending the returned bytes.
+    ///
     /// @param p_flag - Prefer native multicast flag
     /// Returns encoded Request message as Uint8Array
     #[wasm_bindgen(js_name = requestMembership)]
