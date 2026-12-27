@@ -805,8 +805,19 @@ impl<P: Platform> SubscriptionManager<P> {
             }
             return Ok(());
         }
-        // 3. Retransmissions: each due leave, then the latest join's next one.
+        // 3. Retransmissions: the unanswered Request, each due leave, then the
+        //    latest join's next one.
         if self.inner.state() == GatewayState::Active {
+            if self
+                .request_retransmission_ms()
+                .is_some_and(|due| now_ms >= due)
+            {
+                self.request_retries += 1;
+                self.transmit_handshake_message()?;
+                self.last_request_at_ms = Some(now_ms);
+                self.request_timeout_ms =
+                    self.draw_timeout_ms(self.request_retries, REQUEST_TIMEOUT_MS);
+            }
             while let Some(i) = self
                 .leave_retransmissions
                 .iter()
@@ -836,9 +847,23 @@ impl<P: Platform> SubscriptionManager<P> {
         Ok(())
     }
 
-    /// When the query timer next fires while Active, if it is armed. A lost
-    /// Request or Query re-arms it one interval after the Request, not on
-    /// every tick.
+    /// When the Request still waiting for its Query is next resent while Active
+    /// (RFC 7450 §5.2.3.5.3). Until it is answered, a relay that keeps only the
+    /// latest pair refuses the one our Updates and Teardown still carry.
+    fn request_retransmission_ms(&self) -> Option<u64> {
+        let sent = self.last_request_at_ms?;
+        if self.inner.state() != GatewayState::Active
+            || self.last_query_at_ms >= Some(sent)
+            || self.request_retries >= self.max_retransmissions()
+        {
+            return None;
+        }
+        Some(sent + self.request_timeout_ms)
+    }
+
+    /// When the query timer next fires while Active, if it is armed. Once the
+    /// retransmissions of a lost Request or Query run out, it sends a new
+    /// Request one interval after the last one.
     fn query_timer_deadline_ms(&self) -> Option<u64> {
         if self.inner.state() != GatewayState::Active || self.groups.is_empty() {
             return None;
@@ -868,6 +893,7 @@ impl<P: Platform> SubscriptionManager<P> {
         if let Some(t) = self.query_timer_deadline_ms() {
             candidates.push(t);
         }
+        candidates.extend(self.request_retransmission_ms());
         if self.inner.state() == GatewayState::Active {
             if let Some(t) = self.next_report_retransmission_ms {
                 candidates.push(t);
@@ -2144,20 +2170,31 @@ mod tests {
         }
     }
 
-    /// A lost Request (or lost Query) re-arms the timer one interval after the
-    /// Request, rather than resending it on every tick.
+    /// A lost Request (or lost Query) is retransmitted unchanged; once those run
+    /// out, the query timer starts over with a new one.
     #[test]
-    fn an_unanswered_keepalive_request_is_retried_after_one_interval() {
+    fn an_unanswered_keepalive_request_is_retransmitted_then_replaced() {
         let mut m = mgr();
         drive_to_active(&mut m, ssm("232.0.0.1", "10.0.0.1"));
         let ka_ms = (AmtConfig::DEFAULT_KEEPALIVE_SECS as u64) * 1000;
-        m.tick(1200 + ka_ms).unwrap();
-        assert_eq!(sent_types(&drain(&mut m)), vec![0x03]);
-        m.tick(1200 + 2 * ka_ms - 1).unwrap();
-        assert!(drain(&mut m).is_empty());
-        assert_eq!(m.next_wakeup_ms(), Some(1200 + 2 * ka_ms));
-        m.tick(1200 + 2 * ka_ms).unwrap();
-        assert_eq!(sent_types(&drain(&mut m)), vec![0x03]);
+        let request = |m: &mut SubscriptionManager<TestPlatform>, t: u64| {
+            m.tick(t).unwrap();
+            match &drain(m)[..] {
+                [Event::Transmit { payload, .. }] if payload[0] == 0x03 => payload.clone(),
+                other => panic!("{other:?}"),
+            }
+        };
+        let mut t = 1200 + ka_ms;
+        let first = request(&mut m, t);
+        for _ in 0..m.max_retransmissions() {
+            assert_eq!(m.next_wakeup_ms(), Some(t + REQUEST_TIMEOUT_MS));
+            m.tick(t + REQUEST_TIMEOUT_MS - 1).unwrap();
+            assert!(drain(&mut m).is_empty(), "early");
+            t += REQUEST_TIMEOUT_MS;
+            assert_eq!(request(&mut m, t), first);
+        }
+        assert_eq!(m.next_wakeup_ms(), Some(t + ka_ms));
+        assert_ne!(request(&mut m, t + ka_ms), first);
         assert_eq!(
             m.state(),
             GatewayState::Active,
