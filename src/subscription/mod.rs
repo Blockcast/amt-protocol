@@ -2165,6 +2165,49 @@ mod tests {
         );
     }
 
+    /// A relay that compares with the latest Request drops a leave sent while
+    /// that Request is unanswered. The retransmission is built after the Query,
+    /// so it carries the new pair.
+    #[test]
+    fn a_leave_sent_while_a_request_is_unanswered_is_repeated_with_the_new_pair() {
+        let mut m = mgr();
+        let key = ssm("232.0.0.1", "10.0.0.1");
+        let old = drive_to_active(&mut m, key.clone());
+        let t = 1200 + (AmtConfig::DEFAULT_KEEPALIVE_SECS as u64) * 1000;
+        m.tick(t).unwrap();
+        let new = match &drain(&mut m)[..] {
+            [Event::Transmit { payload, .. }] => match AmtMessage::decode(payload).unwrap() {
+                AmtMessage::Request { request_nonce, .. } => request_nonce,
+                other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        };
+        assert_ne!(new, old);
+
+        m.unsubscribe(&key, t + 1).unwrap();
+        let first = updates(&drain(&mut m));
+        assert!(
+            matches!(&first[..], [(AmtMessage::MembershipUpdate { request_nonce, .. }, _)]
+                if *request_nonce == old),
+            "{first:?}"
+        );
+
+        m.handle_datagram(&refresh_query(new, [7; 6]), t + 1)
+            .unwrap();
+        drain(&mut m);
+        let repeated = updates_within_interval(&mut m, t + 1);
+        assert_eq!(repeated.len(), 1, "{repeated:?}");
+        assert!(
+            matches!(&repeated[0].0, AmtMessage::MembershipUpdate { request_nonce, response_mac, .. }
+                if *request_nonce == new && *response_mac == [7; 6]),
+            "{repeated:?}"
+        );
+        assert_eq!(
+            report_of(&repeated[0].0),
+            report::build_block_v4(&key).unwrap()
+        );
+    }
+
     /// An incremental join's Update carries no fresh MAC, so it must not push
     /// the next Request back; otherwise frequent joins starve the refresh.
     #[test]
