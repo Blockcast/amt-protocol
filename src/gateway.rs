@@ -165,6 +165,12 @@ impl<P: Platform> AmtGateway<P> {
         self.relay_address
     }
 
+    /// Nonce of the Request in use, once one has been sent.
+    #[cfg(feature = "native")]
+    pub(crate) fn request_nonce(&self) -> Option<u32> {
+        self.request_nonce
+    }
+
     /// Get current relay port
     pub fn relay_port(&self) -> u16 {
         self.relay_port

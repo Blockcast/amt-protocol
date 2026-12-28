@@ -155,6 +155,10 @@ impl<P: Platform> SubscriptionManager<P> {
     pub fn relay_address(&self) -> Option<IpAddr> {
         self.inner.relay_address()
     }
+    #[cfg(feature = "native")]
+    pub(crate) fn request_nonce(&self) -> Option<u32> {
+        self.inner.request_nonce()
+    }
     pub fn relay_port(&self) -> u16 {
         self.inner.relay_port()
     }
