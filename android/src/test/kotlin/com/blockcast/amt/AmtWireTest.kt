@@ -90,6 +90,21 @@ class AmtWireTest {
     }
 
     @Test
+    fun dataAndQueryAreAcceptedFromTheDiscoveryAddressAtTheRelayPort() {
+        val relay = InetSocketAddress("198.51.100.7", 2268)
+        val discovery = InetSocketAddress("192.0.2.1", 2268)
+        val unspecified = InetSocketAddress("0.0.0.0", 2268)
+        for (type in listOf(AmtWire.MULTICAST_DATA, AmtWire.MEMBERSHIP_QUERY)) {
+            assertTrue(AmtWire.acceptedFrom(type, InetSocketAddress("192.0.2.1", 2268), relay, discovery))
+            assertTrue(AmtWire.acceptedFrom(type, InetSocketAddress("198.51.100.7", 2268), relay, discovery))
+            assertFalse(AmtWire.acceptedFrom(type, InetSocketAddress("192.0.2.1", 2269), relay, discovery))
+            assertFalse(AmtWire.acceptedFrom(type, InetSocketAddress("198.51.100.7", 2269), relay, discovery))
+            assertFalse(AmtWire.acceptedFrom(type, InetSocketAddress("203.0.113.9", 2268), relay, discovery))
+            assertFalse(AmtWire.acceptedFrom(type, unspecified, relay, unspecified))
+        }
+    }
+
+    @Test
     fun dataAndQueryAreAcceptedOnlyFromTheLearnedRelay() {
         val relay = InetSocketAddress("198.51.100.7", 2268)
         val sameRelay = InetSocketAddress("198.51.100.7", 2268)
