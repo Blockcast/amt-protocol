@@ -139,6 +139,7 @@ class AmtSession @JvmOverloads constructor(
             check(gateway == null) { "session is already open" }
             val gw = AmtGateway.create(checkNotNull(address.hostAddress), relayPort)
             pendingRequest = null
+            discovered = false
             val s = DatagramSocket()
             try {
                 if (receiveBufferBytes > 0) s.receiveBufferSize = receiveBufferBytes
@@ -215,8 +216,9 @@ class AmtSession @JvmOverloads constructor(
      * then return the gateway to [AmtGateway.State.IDLE] with the relay still known, so
      * [join] can be called again. A [join] still waiting fails. No-op when the session is
      * closed.
-     * Best effort: while a refresh is in flight the gateway is not ACTIVE, so no Teardown
-     * is sent and the relay forwards until its membership timer expires.
+     * Best effort: the Teardown is sent once and not acknowledged, also while a refresh is
+     * in flight. If it is lost, or the relay does not support Teardown, the relay forwards
+     * until its membership timer expires.
      *
      * @throws IOException on socket failure.
      */
@@ -231,7 +233,8 @@ class AmtSession @JvmOverloads constructor(
                 joining.clear()
                 leaves++
                 pendingRequest = null
-                gw.reset()
+                // Discovery has no tunnel to end, and a reset would refuse its Advertisement.
+                if (gw.state != AmtGateway.State.DISCOVERING) gw.reset()
                 changed.signalAll()
             }
         }
@@ -257,18 +260,27 @@ class AmtSession @JvmOverloads constructor(
         }
     }
 
-    /** Send [send]'s datagram and wait up to [replyTimeoutMillis] for [done], [attempts] times over. */
+    /**
+     * Send [send]'s datagram and wait up to [replyTimeoutMillis] for [done], [attempts] times over.
+     * The lock is held except while waiting, so no reply lands between a timeout and what follows.
+     */
     private fun exchange(what: String, send: (AmtGateway) -> ByteArray, done: () -> Boolean) {
-        repeat(attempts) {
-            lock.withLock {
+        lock.withLock {
+            repeat(attempts) {
                 val gw = gateway ?: throw AmtException(AmtError.CLOSED, "session closed during $what")
                 sendToRelay(send(gw))
                 var left = TimeUnit.MILLISECONDS.toNanos(replyTimeoutMillis)
-                while (!done() && gateway != null && left > 0) left = changed.awaitNanos(left)
+                try {
+                    while (!done() && gateway != null && left > 0) left = changed.awaitNanos(left)
+                } catch (e: InterruptedException) {
+                    // A reply handled before the interrupt was seen has taken effect.
+                    if (!done()) throw e
+                    Thread.currentThread().interrupt()
+                }
                 if (done()) return
             }
+            throw AmtException(AmtError.TIMEOUT, "$what: no reply from $relay after $attempts x $replyTimeoutMillis ms")
         }
-        throw AmtException(AmtError.TIMEOUT, "$what: no reply from $relay after $attempts x $replyTimeoutMillis ms")
     }
 
     /** Caller holds [lock]. */
