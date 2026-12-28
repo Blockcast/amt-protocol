@@ -34,6 +34,7 @@ object AmtWire {
      * never match. Everything else passes: an anycast discovery reply may come from the
      * relay's unicast address, and the native side checks its nonce.
      */
+    @JvmOverloads
     fun acceptedFrom(
         type: Int,
         from: SocketAddress,
