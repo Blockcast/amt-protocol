@@ -133,7 +133,7 @@ class AmtSession @JvmOverloads constructor(
      * @throws IOException on resolution or socket failure.
      * @throws IllegalStateException when already open.
      */
-    @Throws(IOException::class)
+    @Throws(IOException::class, InterruptedException::class)
     fun open() {
         val address = InetAddress.getByName(relayHost)
         lock.withLock {
@@ -141,6 +141,7 @@ class AmtSession @JvmOverloads constructor(
             val gw = AmtGateway.create(checkNotNull(address.hostAddress), relayPort)
             pendingRequest = null
             discovered = false
+            droppedDatagrams = 0
             val s = DatagramSocket()
             try {
                 if (receiveBufferBytes > 0) s.receiveBufferSize = receiveBufferBytes
@@ -182,11 +183,11 @@ class AmtSession @JvmOverloads constructor(
      *   [AmtError.CLOSED] when [close] is.
      * @throws IOException on socket failure.
      */
-    @Throws(IOException::class)
+    @Throws(IOException::class, InterruptedException::class)
     fun join(channel: SsmChannel) {
         // Held except while waiting, so no Query lands between a timeout and its cleanup.
         lock.withLock {
-            if (gateway == null) throw AmtException(AmtError.INVALID_STATE, "session is not open")
+            val opened = gateway ?: throw AmtException(AmtError.INVALID_STATE, "session is not open")
             joining += channel
             val before = updatesSent
             val generation = leaves
@@ -198,7 +199,8 @@ class AmtSession @JvmOverloads constructor(
                     done = { updatesSent > before || leaves != generation },
                 )
                 if (leaves != generation) {
-                    val error = if (gateway == null) AmtError.CLOSED else AmtError.INVALID_STATE
+                    // A different gateway means a close() (and maybe an open()) ran meanwhile.
+                    val error = if (gateway !== opened) AmtError.CLOSED else AmtError.INVALID_STATE
                     throw AmtException(error, "left while joining $channel")
                 }
                 joined = true
@@ -281,6 +283,8 @@ class AmtSession @JvmOverloads constructor(
                 }
                 if (done()) return
             }
+            // close() during the last attempt ends the wait without a reply: not a timeout.
+            if (gateway == null) throw AmtException(AmtError.CLOSED, "session closed during $what")
             throw AmtException(AmtError.TIMEOUT, "$what: no reply from $relay after $attempts x $replyTimeoutMillis ms")
         }
     }

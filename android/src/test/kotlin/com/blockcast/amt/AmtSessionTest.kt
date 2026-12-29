@@ -182,6 +182,69 @@ class AmtSessionTest {
     }
 
     @Test(timeout = 10_000)
+    fun closeDuringTheLastAttemptFailsTheJoinWithClosed() {
+        assumeTrue("host libamt_protocol.so not given (-PamtNativeDir)", System.getProperty("amt.nativeDir") != null)
+        FakeRelay().use { relay ->
+            AmtSession("127.0.0.1", silent, relayPort = relay.port, attempts = 1).use { session ->
+                session.open()
+                relay.answerRequests = false
+                val (waiting, failure) = joinInBackground(session, SsmChannel("203.0.113.9", "232.1.1.1"))
+                relay.awaitRequests(1)
+                session.close()
+                waiting.join(1_000)
+                assertFalse("join still waiting after close", waiting.isAlive)
+                assertEquals(AmtError.CLOSED, (failure.get() as AmtException).error)
+            }
+        }
+    }
+
+    @Test(timeout = 10_000)
+    fun aCloseAndReopenBeforeAWaitingJoinWakesStillFailsItWithClosed() {
+        assumeTrue("host libamt_protocol.so not given (-PamtNativeDir)", System.getProperty("amt.nativeDir") != null)
+        FakeRelay().use { relay ->
+            AmtSession("127.0.0.1", silent, relayPort = relay.port).use { session ->
+                session.open()
+                relay.answerRequests = false
+                val (waiting, failure) = joinInBackground(session, SsmChannel("203.0.113.9", "232.1.1.1"))
+                relay.awaitRequests(1)
+                // Holding the lock keeps the join from waking until open() waits for its Advertisement.
+                val lock = session.field("lock").get(session) as ReentrantLock
+                lock.lock()
+                try {
+                    session.close()
+                    session.open()
+                } finally {
+                    lock.unlock()
+                }
+                waiting.join(1_000)
+                assertFalse("join still waiting", waiting.isAlive)
+                assertEquals(AmtError.CLOSED, (failure.get() as AmtException).error)
+            }
+        }
+    }
+
+    @Test(timeout = 10_000)
+    fun openResetsTheDroppedDatagramCount() {
+        assumeTrue("host libamt_protocol.so not given (-PamtNativeDir)", System.getProperty("amt.nativeDir") != null)
+        FakeRelay().use { relay ->
+            AmtSession("127.0.0.1", silent, relayPort = relay.port).use { session ->
+                session.open()
+                session.close()
+                session.field("droppedDatagrams").setLong(session, 5)
+                session.open()
+                assertEquals(0L, session.droppedDatagrams)
+            }
+        }
+    }
+
+    @Test
+    fun openAndJoinDeclareInterruptedException() {
+        for (method in listOf(AmtSession::class.java.getMethod("open"), AmtSession::class.java.getMethod("join", SsmChannel::class.java))) {
+            assertTrue(method.name, InterruptedException::class.java in method.exceptionTypes)
+        }
+    }
+
+    @Test(timeout = 10_000)
     fun aReopenWaitsForANewAdvertisement() {
         assumeTrue("host libamt_protocol.so not given (-PamtNativeDir)", System.getProperty("amt.nativeDir") != null)
         FakeRelay().use { relay ->
