@@ -270,6 +270,10 @@ class AmtSessionTest {
         FakeRelay().use { relay ->
             AmtSession("127.0.0.1", silent, relayPort = relay.port).use { session ->
                 session.open()
+                // No receive tick may queue for the lock beside the Query: let the receive
+                // already in progress expire, after which the socket blocks without one.
+                (session.field("socket").get(session) as java.net.DatagramSocket).soTimeout = 0
+                Thread.sleep(1_200)
                 val asked = CountDownLatch(1)
                 val answer = CountDownLatch(1)
                 relay.beforeReply = {
@@ -324,6 +328,7 @@ class AmtSessionTest {
             }
         }
         return joiner to failure
+    }
     // The fake relay's replies to a loopback gateway come from 127.0.0.1, whichever
     // 127/8 address the gateway sent to.
 

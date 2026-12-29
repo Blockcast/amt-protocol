@@ -216,7 +216,7 @@ class AmtSession @JvmOverloads constructor(
     /**
      * End the tunnel: send the Teardown (section 5.2.3.7) when the relay supports one,
      * then return the gateway to [AmtGateway.State.IDLE] with the relay still known, so
-     * [join] can be called again. A [join] still waiting fails. No-op when the session is
+     * [join] can be called again; discovery still in progress is left alone. A [join] still waiting fails. No-op when the session is
      * closed.
      * Best effort: the Teardown is sent once and not acknowledged, also while a refresh is
      * in flight. If it is lost, or the relay does not support Teardown, the relay forwards
