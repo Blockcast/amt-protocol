@@ -422,6 +422,30 @@ class AmtSessionTest {
         }
     }
 
+    @Test(timeout = 10_000)
+    fun closeDuringTheLastDiscoveryAttemptFailsOpenWithClosed() {
+        assumeTrue("host libamt_protocol.so not given (-PamtNativeDir)", System.getProperty("amt.nativeDir") != null)
+        FakeRelay().use { relay ->
+            val asked = CountDownLatch(1)
+            relay.beforeReply = { asked.countDown(); Thread.sleep(500) }
+            AmtSession("127.0.0.1", silent, relayPort = relay.port, attempts = 1).use { session ->
+                val failure = AtomicReference<Exception?>()
+                val opening = thread {
+                    try {
+                        session.open()
+                    } catch (e: Exception) {
+                        failure.set(e)
+                    }
+                }
+                asked.await()
+                session.close()
+                opening.join(1_000)
+                assertFalse("open still waiting after close", opening.isAlive)
+                assertEquals(AmtError.CLOSED, (failure.get() as AmtException).error)
+            }
+        }
+    }
+
     /** Advertisement, Query, then Multicast Data every 5 ms once an Update arrives (RFC 7450 section 5.1). */
     private class FakeRelay(
         bind: InetAddress = InetAddress.getLoopbackAddress(),
