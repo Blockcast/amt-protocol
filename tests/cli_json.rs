@@ -244,7 +244,12 @@ async fn timeout_sends_leave_then_teardown() {
     let v: serde_json::Value = serde_json::from_str(stdout.trim()).expect(&stdout);
     assert_eq!(v["outcome"], "timeout");
     let types = captured_types(&relay).await;
-    assert_eq!(count(&types, MessageType::MembershipUpdate), 3, "{types:?}");
+    // The join goes out 3 times; the fake relay sends one datagram and goes quiet, so the
+    // silence watch (BLO-70770) may add a Request, whose Query draws another Update.
+    assert!(
+        count(&types, MessageType::MembershipUpdate) >= 3,
+        "{types:?}"
+    );
     assert_eq!(count(&types, MessageType::Teardown), 1, "{types:?}");
     assert_eq!(authenticated_teardowns(&relay).await, 1, "{types:?}");
 }
@@ -523,7 +528,11 @@ async fn watch_stops_on_a_sigint_that_arrives_while_the_loop_is_busy() {
         .expect("wait for amt-verify");
     assert!(status.success(), "exit code: {status}");
     let types = captured_types(&relay).await;
-    assert_eq!(count(&types, MessageType::MembershipUpdate), 3, "{types:?}");
+    // At least the 3 of the join: the silence watch adds one per quiet spell (BLO-70770).
+    assert!(
+        count(&types, MessageType::MembershipUpdate) >= 3,
+        "{types:?}"
+    );
     assert_eq!(authenticated_teardowns(&relay).await, 1, "{types:?}");
 }
 

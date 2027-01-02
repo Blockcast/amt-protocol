@@ -447,6 +447,79 @@ class AmtSessionTest {
     }
 
     /** Advertisement, Query, then Multicast Data every 5 ms once an Update arrives (RFC 7450 section 5.1). */
+    /** Waits up to [millis] for [condition]. */
+    private fun await(millis: Long, condition: () -> Boolean): Boolean {
+        val end = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(millis)
+        while (System.nanoTime() < end) {
+            if (condition()) return true
+            Thread.sleep(10)
+        }
+        return condition()
+    }
+
+    @Test(timeout = 20_000)
+    fun aRelayThatStopsAnsweringUnderALiveFlowIsRediscoveredWithinSixSeconds() {
+        assumeTrue("host libamt_protocol.so not given (-PamtNativeDir)", System.getProperty("amt.nativeDir") != null)
+        FakeRelay().use { relay ->
+            // The refresh interval (the relay's Query interval) is far longer than the test.
+            AmtSession("127.0.0.1", silent, relayPort = relay.port, refreshIntervalMillis = 100_000).use { session ->
+                session.open()
+                session.join(SsmChannel("203.0.113.9", "232.1.1.1"))
+                Thread.sleep(500)
+                assertEquals(1, relay.discoveries.get())
+                relay.streaming = false
+                relay.answerRequests = false
+                assertTrue("no new Discovery", await(6_000) { relay.discoveries.get() == 2 })
+                assertTrue("no Request before it", relay.requests.get() >= 3)
+            }
+        }
+    }
+
+    @Test(timeout = 20_000)
+    fun aSourceThatPausesUnderARelayThatAnswersCausesNoReconnect() {
+        assumeTrue("host libamt_protocol.so not given (-PamtNativeDir)", System.getProperty("amt.nativeDir") != null)
+        FakeRelay().use { relay ->
+            AmtSession("127.0.0.1", silent, relayPort = relay.port, refreshIntervalMillis = 100_000).use { session ->
+                session.open()
+                session.join(SsmChannel("203.0.113.9", "232.1.1.1"))
+                Thread.sleep(500)
+                relay.streaming = false
+                Thread.sleep(8_000)
+                assertEquals(1, relay.discoveries.get())
+                assertTrue("the source's silence was probed", relay.requests.get() >= 2)
+            }
+        }
+    }
+
+    @Test(timeout = 30_000)
+    fun aReaderThatStallsForTenSecondsCausesNoReconnectWhenItComesBack() {
+        assumeTrue("host libamt_protocol.so not given (-PamtNativeDir)", System.getProperty("amt.nativeDir") != null)
+        FakeRelay().use { relay ->
+            val stalled = CountDownLatch(1)
+            val first = AtomicInteger()
+            val listener = object : AmtSession.Listener {
+                override fun onPacket(ipPacket: ByteArray) {
+                    if (first.getAndIncrement() == 0) {
+                        relay.streaming = false
+                        stalled.countDown()
+                        Thread.sleep(10_000)
+                    }
+                }
+            }
+            AmtSession("127.0.0.1", listener, relayPort = relay.port, refreshIntervalMillis = 100_000).use { session ->
+                session.open()
+                session.join(SsmChannel("203.0.113.9", "232.1.1.1"))
+                stalled.await()
+                Thread.sleep(10_500)
+                val requests = relay.requests.get()
+                // The silence counts anew from the return: no probe within the silence limit.
+                Thread.sleep(1_000)
+                assertEquals(requests, relay.requests.get())
+                assertEquals(1, relay.discoveries.get())
+            }
+        }
+    }
+
     private class FakeRelay(
         bind: InetAddress = InetAddress.getLoopbackAddress(),
         private val advertised: Byte = 1,
@@ -454,6 +527,11 @@ class AmtSessionTest {
         private val socket = DatagramSocket(0, bind)
         val port: Int = socket.localPort
         val requests = AtomicInteger()
+        val discoveries = AtomicInteger()
+
+        /** Whether the source sends data; false is a paused source or, with [answerRequests] false, a dead relay. */
+        @Volatile
+        var streaming = true
 
         @Volatile
         var queryDelayMillis = 0L
@@ -492,6 +570,7 @@ class AmtSessionTest {
                     socket.receive(packet)
                     val nonce = buffer.copyOfRange(4, 8)
                     val type = buffer[0].toInt()
+                    if (type == 1) discoveries.incrementAndGet()
                     if (type == 1 || type == 3) beforeReply()
                     val reply = when (type) {
                         1 -> byteArrayOf(2, 0, 0, 0) + nonce + byteArrayOf(127, 0, 0, advertised)
@@ -520,7 +599,7 @@ class AmtSessionTest {
             val data = byteArrayOf(6, 0) + ByteArray(28)
             try {
                 while (true) {
-                    gateway?.let { socket.send(DatagramPacket(data, data.size, it)) }
+                    if (streaming) gateway?.let { socket.send(DatagramPacket(data, data.size, it)) }
                     Thread.sleep(5)
                 }
             } catch (closed: SocketException) {

@@ -113,3 +113,23 @@ staging verification procedure.
 ## License
 
 MIT
+
+## Dead-relay detection (silence watch)
+
+A gateway with a subscription notices a dead relay within seconds, not at the relay's
+Query interval (100 to 115 s). The same rules and numbers as go-amt (`silence.go`, go-amt#262)
+apply in the Rust `SubscriptionManager` (native and WASM) and in the Android `AmtSession`:
+
+- A live flow quiet for 2 s: send a Request, and once more after 1 s. A Query answers it:
+  only the source is quiet, nothing else happens until data comes back.
+- No Query within 3 s of the first Request (up to 1 s shorter, random): new Discovery to the
+  configured address, so an anycast address reaches the next relay.
+- Three such reconnects within ten minutes: `AmtError::RelayDead` warning (Android:
+  `Listener.onRelayDead`), so the caller can take another relay. Data does not reset the count.
+- Silence counts only for a tunnel with a subscription and a flow that has had data, and only
+  while the caller runs: a tick or step more than 1 s late (background app, stalled tab or
+  reader) restarts the silence instead of counting it. WASM callers must therefore tick at
+  `next_wakeup_ms()`, which includes the silence deadlines.
+- A Request that could not be sent starts no clock.
+
+Not covered: the Linux kernel gateway (30 to 145 s by design, BLO-70711).

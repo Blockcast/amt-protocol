@@ -12,6 +12,7 @@ pub mod report;
 
 mod query;
 mod reassembly;
+pub mod silence;
 pub use reassembly::ReassemblyStats;
 
 use std::collections::{HashMap, VecDeque};
@@ -107,6 +108,9 @@ pub struct SubscriptionManager<P: Platform> {
     /// [`SubscriptionManager::filter_drops`].
     filter_drops: FilterDrops,
     reassembly: reassembly::Reassembler,
+    silence: silence::SilenceWatch,
+    /// When silence reconnects happened, for [`silence::SILENCE_DEAD_RECONNECTS`].
+    silence_reconnects: Vec<u64>,
 }
 
 /// Inner packets [`SubscriptionManager::handle_datagram`] dropped because no
@@ -146,6 +150,8 @@ impl<P: Platform> SubscriptionManager<P> {
             closed: false,
             filter_drops: FilterDrops::default(),
             reassembly: Default::default(),
+            silence: Default::default(),
+            silence_reconnects: Vec::new(),
         }
     }
 
@@ -357,6 +363,8 @@ impl<P: Platform> SubscriptionManager<P> {
     }
 
     fn handle_data(&mut self, ip_packet: &[u8], now_ms: u64) {
+        // Any Multicast Data message shows the relay and the flow alive.
+        self.silence.on_data(now_ms);
         let Ok(ip) = inner_packet::parse_ip(ip_packet) else {
             self.out_queue
                 .push_back(Event::Warning(AmtError::MalformedInner));
@@ -504,6 +512,7 @@ impl<P: Platform> SubscriptionManager<P> {
         // restart budget, and the query timer restarts from here.
         self.discovery_restarts = 0;
         self.last_query_at_ms = Some(now_ms);
+        self.silence.on_answer();
         self.robustness = query::querier_robustness(&general_query);
         // RFC 7450 §5.2.3.7.1: a Query reporting a gateway endpoint other than
         // the one the last Update was sent from means the relay still forwards
@@ -732,6 +741,9 @@ impl<P: Platform> SubscriptionManager<P> {
         if self.shutting_down {
             return Ok(());
         }
+        if self.silence_step(now_ms)? {
+            return Ok(());
+        }
         // 1. Discovery retry / give-up.
         if self.inner.state() == GatewayState::Discovering {
             if let Some(t) = self.last_discovery_at_ms {
@@ -851,12 +863,62 @@ impl<P: Platform> SubscriptionManager<P> {
         Ok(())
     }
 
+    /// Act on the silence watch (see [`silence`]). Returns true when it started a
+    /// new Discovery, which ends this tick.
+    fn silence_step(&mut self, now_ms: u64) -> Result<bool> {
+        // Only a tunnel with a subscription is watched.
+        if self.inner.state() != GatewayState::Active || self.groups.is_empty() {
+            self.silence.disarm();
+            if self.groups.is_empty() {
+                self.silence_reconnects.clear();
+            }
+            return Ok(false);
+        }
+        let mut b = [0u8; 4];
+        self.platform.random_bytes(&mut b);
+        let jitter = u32::from_be_bytes(b) as u64 % silence::SILENCE_JITTER_MS;
+        match self.silence.step(now_ms, jitter) {
+            silence::SilenceAction::None => {}
+            silence::SilenceAction::Request => {
+                if self.send_request(now_ms).is_err() {
+                    self.silence.unsent();
+                    // No Request went out: start the silence anew so the tick
+                    // does not retry at once and spin.
+                    self.silence.hold(now_ms);
+                }
+            }
+            silence::SilenceAction::Resend => self.transmit_handshake_message()?,
+            silence::SilenceAction::Reconnect => {
+                self.silence_reconnects
+                    .retain(|t| now_ms.saturating_sub(*t) < silence::SILENCE_DEAD_WINDOW_MS);
+                self.silence_reconnects.push(now_ms);
+                if self.silence_reconnects.len() >= silence::SILENCE_DEAD_RECONNECTS {
+                    // This manager knows one configured address; a caller that has
+                    // another relay to take acts on this warning.
+                    self.out_queue
+                        .push_back(Event::Warning(AmtError::RelayDead));
+                }
+                // The configured address, so an anycast one reaches the next relay.
+                self.inner.reset();
+                self.inner
+                    .set_relay(self.cfg.relay_address, self.cfg.relay_port);
+                self.last_request_at_ms = None;
+                self.discovery_retries = 0;
+                self.start_discovery(now_ms)?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// When the Request still waiting for its Query is next resent while Active
     /// (RFC 7450 §5.2.3.5.3). Until it is answered, a relay that keeps only the
     /// latest pair refuses the one our Updates and Teardown still carry.
     fn request_retransmission_ms(&self) -> Option<u64> {
         let sent = self.last_request_at_ms?;
+        // The silence probe resends its own Request; a second timer would double it.
         if self.inner.state() != GatewayState::Active
+            || self.silence.probing()
             || self.last_query_at_ms >= Some(sent)
             || self.request_retries >= self.max_retransmissions()
         {
@@ -898,6 +960,9 @@ impl<P: Platform> SubscriptionManager<P> {
             candidates.push(t);
         }
         candidates.extend(self.request_retransmission_ms());
+        if self.inner.state() == GatewayState::Active && !self.groups.is_empty() {
+            candidates.extend(self.silence.deadline());
+        }
         if self.inner.state() == GatewayState::Active {
             if let Some(t) = self.next_report_retransmission_ms {
                 candidates.push(t);
@@ -3282,5 +3347,191 @@ mod tests {
         assert_eq!(v4(&two), vec![(1, G, vec![S1, S2])]);
         let mixed = [ssm("232.0.0.1", "10.0.0.1"), asm("232.0.0.1")];
         assert_eq!(v4(&mixed), vec![(2, G, vec![])]);
+    }
+
+    // ---- Silence watch (go-amt#262): a dead relay is noticed within seconds ----
+
+    fn live_flow() -> SubscriptionManager<TestPlatform> {
+        let mut m = mgr();
+        drive_to_active(&mut m, ssm("232.0.0.1", "10.0.0.1"));
+        m
+    }
+
+    fn feed_data(m: &mut SubscriptionManager<TestPlatform>, at: u64) {
+        let inner = synth_v4_udp_packet([10, 0, 0, 1], [232, 0, 0, 1], 5004, 5005, b"abcd");
+        m.handle_datagram(&AmtMessage::MulticastData { ip_packet: inner }.encode(), at)
+            .unwrap();
+        drain(m);
+    }
+
+    /// Ticks every 250 ms from `from` to `to`, returning what went out as
+    /// (time, AMT message type).
+    fn run_ticks(m: &mut SubscriptionManager<TestPlatform>, from: u64, to: u64) -> Vec<(u64, u8)> {
+        let mut sent = vec![];
+        let mut t = from;
+        while t <= to {
+            m.tick(t).unwrap();
+            sent.extend(sent_types(&drain(m)).into_iter().map(|ty| (t, ty)));
+            t += 250;
+        }
+        sent
+    }
+
+    /// A relay that serves data every 100 ms until `last_data`, then stops
+    /// answering. Returns when its gateway sent the new Discovery.
+    fn discovery_after_relay_dies(
+        m: &mut SubscriptionManager<TestPlatform>,
+        last_data: u64,
+    ) -> u64 {
+        let mut t = 1_300;
+        while t <= last_data {
+            feed_data(m, t);
+            t += 100;
+        }
+        let sent = run_ticks(m, last_data, last_data + 20_000);
+        assert_eq!(sent[0].1, 0x03, "first a Request: {sent:?}");
+        assert!(sent[0].0 - last_data <= 2_250, "{sent:?}");
+        assert_eq!(sent[1].1, 0x03, "then the same Request again: {sent:?}");
+        let d = sent
+            .iter()
+            .find(|(_, ty)| *ty == 0x01)
+            .expect("a Discovery");
+        d.0
+    }
+
+    #[test]
+    fn a_relay_that_stops_answering_under_a_live_flow_is_rediscovered_within_six_seconds() {
+        // keepalive_interval_secs is the relay's Query interval, 100 s+: it must not matter.
+        let mut m = live_flow();
+        let at = discovery_after_relay_dies(&mut m, 4_000);
+        assert!(at - 4_000 <= 6_000, "{} ms", at - 4_000);
+        assert_eq!(m.state(), GatewayState::Discovering);
+        assert_eq!(
+            m.relay_address(),
+            Some("192.0.2.96".parse().unwrap()),
+            "the configured address, which anycast maps to the next relay"
+        );
+    }
+
+    #[test]
+    fn gateways_that_lose_one_relay_do_not_discover_in_the_same_instant() {
+        let mut times = std::collections::BTreeSet::new();
+        for seed in 0..8u64 {
+            let mut m = live_flow();
+            m.platform.set_nonce_seed(seed * 7919 + 1);
+            times.insert(discovery_after_relay_dies(&mut m, 4_000));
+        }
+        assert!(times.len() > 1, "{times:?}");
+    }
+
+    #[test]
+    fn a_source_that_pauses_under_a_relay_that_answers_causes_no_reconnect() {
+        let mut m = live_flow();
+        feed_data(&mut m, 2_000);
+        let mut t = 2_000;
+        let mut nonce = 0;
+        let mut requests = 0;
+        // 90 s of silence; the relay answers every Request with a Query.
+        while t < 92_000 {
+            t += 250;
+            m.tick(t).unwrap();
+            for ev in drain(&mut m) {
+                if let Event::Transmit { payload, .. } = ev {
+                    assert_ne!(payload[0], 0x01, "Discovery at {t}");
+                    if payload[0] == 0x03 {
+                        requests += 1;
+                        nonce =
+                            u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
+                        m.handle_datagram(&refresh_query(nonce, [9; 6]), t + 10)
+                            .unwrap();
+                        drain(&mut m);
+                    }
+                }
+            }
+        }
+        assert_ne!(nonce, 0, "a Request was sent");
+        assert_eq!(m.state(), GatewayState::Active);
+        // Only the query timer probes after the first answer: far fewer than one per 2 s.
+        assert!(requests <= 4, "{requests} Requests in 90 s");
+    }
+
+    #[test]
+    fn a_caller_that_was_away_starts_no_reconnect_when_it_comes_back() {
+        let mut m = live_flow();
+        feed_data(&mut m, 2_000);
+        // The tab stalled, or the app was in the background, for 10 s.
+        m.tick(12_000).unwrap();
+        assert!(sent_types(&drain(&mut m)).is_empty());
+        let sent = run_ticks(&mut m, 12_250, 13_900);
+        assert!(sent.is_empty(), "{sent:?}");
+        // Its silence counts anew from the return, so a dead relay is still found.
+        let sent = run_ticks(&mut m, 14_000, 25_000);
+        assert!(sent.iter().any(|(_, ty)| *ty == 0x01), "{sent:?}");
+    }
+
+    #[test]
+    fn a_flow_without_data_or_without_a_subscription_is_not_watched() {
+        let mut m = live_flow();
+        assert!(run_ticks(&mut m, 1_300, 30_000)
+            .iter()
+            .all(|(_, ty)| *ty != 0x01));
+        assert_eq!(
+            m.next_wakeup_ms(),
+            Some(1_200 + 60_000),
+            "no silence deadline"
+        );
+        feed_data(&mut m, 40_000);
+        assert_eq!(m.next_wakeup_ms(), Some(42_000));
+        m.unsubscribe(&ssm("232.0.0.1", "10.0.0.1"), 40_100)
+            .unwrap();
+        drain(&mut m);
+        let sent = run_ticks(&mut m, 40_250, 60_000);
+        assert!(
+            sent.iter().all(|(_, ty)| *ty != 0x01 && *ty != 0x03),
+            "{sent:?}"
+        );
+    }
+
+    #[test]
+    fn three_silence_reconnects_within_ten_minutes_ask_for_another_relay() {
+        let mut m = live_flow();
+        let mut t = 1_300;
+        for n in 1..=3 {
+            // The relay comes back for a burst, then goes quiet again.
+            feed_data(&mut m, t);
+            let mut done = false;
+            let end = t + 20_000;
+            while t < end && !done {
+                t += 250;
+                m.tick(t).unwrap();
+                let events = drain(&mut m);
+                let warned = events
+                    .iter()
+                    .any(|ev| matches!(ev, Event::Warning(AmtError::RelayDead)));
+                assert_eq!(
+                    warned,
+                    n == 3 && sent_types(&events).contains(&0x01),
+                    "n={n} t={t}"
+                );
+                if let Some(nonce) = events.iter().find_map(|ev| match ev {
+                    Event::Transmit { payload, .. } if payload[0] == 0x01 => {
+                        Some(u32::from_be_bytes([
+                            payload[4], payload[5], payload[6], payload[7],
+                        ]))
+                    }
+                    _ => None,
+                }) {
+                    m.handle_datagram(&advertisement(nonce, "192.0.2.96"), t + 10)
+                        .unwrap();
+                    let rn = request_nonce_from(&drain(&mut m));
+                    m.handle_datagram(&refresh_query(rn, [1; 6]), t + 20)
+                        .unwrap();
+                    drain(&mut m);
+                    t += 20;
+                    done = true;
+                }
+            }
+            assert!(done, "reconnect {n}");
+        }
     }
 }

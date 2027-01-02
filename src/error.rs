@@ -10,6 +10,8 @@ pub enum AmtError {
     InvalidState,
     InvalidNonce,
     UnexpectedMessage,
+    /// Live flow silent and the relay unanswering, three times within ten minutes.
+    RelayDead,
     NoResponseMac,
     /// The relay's Membership Query carried no Gateway Address fields (G flag
     /// unset, RFC 7450 §5.1.4.5), so no Teardown it could authenticate exists.
@@ -31,6 +33,7 @@ impl fmt::Display for AmtError {
             AmtError::InvalidState => write!(f, "Invalid state for operation"),
             AmtError::InvalidNonce => write!(f, "Nonce mismatch"),
             AmtError::UnexpectedMessage => write!(f, "Unexpected message type"),
+            AmtError::RelayDead => write!(f, "Relay went silent under a live flow repeatedly"),
             AmtError::NoResponseMac => write!(f, "No response MAC available"),
             AmtError::NoGatewayAddress => write!(
                 f,

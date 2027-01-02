@@ -50,6 +50,8 @@ pub enum AmtResult {
     NullPointer = 7,
     /// No Gateway Address fields from the relay, so no Teardown can be built
     NoGatewayAddress = 8,
+    /// The relay stopped answering a live flow, repeatedly; take another relay
+    RelayDead = 9,
     /// Unknown error
     Unknown = 99,
 }
@@ -63,6 +65,7 @@ impl From<crate::error::AmtError> for AmtResult {
             crate::error::AmtError::NoGatewayAddress => AmtResult::NoGatewayAddress,
             crate::error::AmtError::InvalidMessage(_) => AmtResult::DecodeError,
             crate::error::AmtError::UnexpectedMessage => AmtResult::InvalidArgument,
+            crate::error::AmtError::RelayDead => AmtResult::RelayDead,
             crate::error::AmtError::IoError(_) => AmtResult::Unknown,
             // Subscription-layer errors (M1)
             crate::error::AmtError::FamilyMismatch => AmtResult::InvalidArgument,
