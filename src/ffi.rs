@@ -63,6 +63,7 @@ impl From<crate::error::AmtError> for AmtResult {
             crate::error::AmtError::NoGatewayAddress => AmtResult::NoGatewayAddress,
             crate::error::AmtError::InvalidMessage(_) => AmtResult::DecodeError,
             crate::error::AmtError::UnexpectedMessage => AmtResult::InvalidArgument,
+            crate::error::AmtError::RelayDead => AmtResult::Unknown,
             crate::error::AmtError::IoError(_) => AmtResult::Unknown,
             // Subscription-layer errors (M1)
             crate::error::AmtError::FamilyMismatch => AmtResult::InvalidArgument,

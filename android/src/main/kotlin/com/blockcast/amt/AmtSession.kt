@@ -8,6 +8,7 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.SocketAddress
 import java.net.SocketTimeoutException
+import java.util.concurrent.ThreadLocalRandom
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.thread
@@ -78,6 +79,14 @@ class AmtSession @JvmOverloads constructor(
          * has already been closed.
          */
         fun onStopped(error: Exception?) {}
+
+        /**
+         * A live flow went silent and the relay did not answer three times within ten
+         * minutes: it stays dead whatever it sends in between. The session keeps
+         * discovering at the configured address; a caller that has another relay closes
+         * this session and opens one to it. Runs on the receive thread, outside the lock.
+         */
+        fun onRelayDead() {}
     }
 
     private val lock = ReentrantLock()
@@ -101,6 +110,17 @@ class AmtSession @JvmOverloads constructor(
     private var leaves = 0L
     /** Channels a Membership Update has carried since the last [leave]. */
     private val channels = LinkedHashSet<SsmChannel>()
+
+    /** A live flow that goes quiet is probed within seconds; see [SilenceWatch]. */
+    private val silence = SilenceWatch()
+    private val silenceReconnects = ArrayDeque<Long>()
+    @Volatile
+    private var relayDead = false
+    /** The Discovery of a silence reconnect, while it waits for its Advertisement or Query, and its resends. */
+    private var reconnecting = false
+    private var reconnectDiscovery: ByteArray? = null
+    private var reconnectAt = 0L
+    private var reconnectResends = 0
 
     /** Datagrams the gateway refused since [open]: stale nonce, malformed, or wrong state. Diagnostics only. */
     @Volatile
@@ -142,6 +162,10 @@ class AmtSession @JvmOverloads constructor(
             pendingRequest = null
             discovered = false
             droppedDatagrams = 0
+            silence.disarm()
+            silenceReconnects.clear()
+            reconnecting = false
+            reconnectDiscovery = null
             val s = DatagramSocket()
             try {
                 if (receiveBufferBytes > 0) s.receiveBufferSize = receiveBufferBytes
@@ -237,6 +261,9 @@ class AmtSession @JvmOverloads constructor(
                 joining.clear()
                 leaves++
                 pendingRequest = null
+                silence.disarm()
+                reconnecting = false
+                reconnectDiscovery = null
                 // Discovery has no tunnel to end, and a reset would refuse its Advertisement.
                 if (gw.state != AmtGateway.State.DISCOVERING) gw.reset()
                 changed.signalAll()
@@ -313,7 +340,12 @@ class AmtSession @JvmOverloads constructor(
                     // Every pass, not only on timeout: a flowing stream never lets receive() time out.
                     tick()
                     inner
-                } ?: continue
+                }
+                if (relayDead) {
+                    relayDead = false
+                    listener.onRelayDead()
+                }
+                if (ipPacket == null) continue
                 listener.onPacket(ipPacket)
             }
         } catch (e: Exception) {
@@ -339,7 +371,10 @@ class AmtSession @JvmOverloads constructor(
                 return null
             }
             when (type) {
-                AmtWire.MULTICAST_DATA -> return gw.handleData(datagram)
+                AmtWire.MULTICAST_DATA -> {
+                    silence.onData(nowMillis())
+                    return gw.handleData(datagram)
+                }
 
                 AmtWire.RELAY_ADVERTISEMENT -> {
                     gw.handleAdvertisement(datagram)
@@ -347,12 +382,22 @@ class AmtSession @JvmOverloads constructor(
                         ?.takeUnless { it.isAnyLocalAddress }
                         ?.let { relay = InetSocketAddress(it, relayPort) }
                     discovered = true
+                    if (reconnectDiscovery != null) {
+                        // A silence reconnect: the Request a join would send, for the channels already joined.
+                        reconnectDiscovery = null
+                        reconnectAt = nowMillis()
+                        reconnectResends = 0
+                        sendToRelay(request(gw))
+                    }
                     changed.signalAll()
                 }
 
                 AmtWire.MEMBERSHIP_QUERY -> {
                     gw.handleQuery(datagram)
                     pendingRequest = null
+                    reconnecting = false
+                    reconnectDiscovery = null
+                    silence.onAnswer()
                     val wanted = channels + joining
                     if (wanted.isEmpty()) {
                         // A Query for a join that was since abandoned: nothing to report.
@@ -387,11 +432,89 @@ class AmtSession @JvmOverloads constructor(
      */
     private fun tick() {
         val gw = gateway ?: return
-        if (channels.isEmpty() || gw.state != AmtGateway.State.ACTIVE) return
+        if (reconnecting) {
+            resendReconnect(gw)
+            return
+        }
+        if (gw.state != AmtGateway.State.ACTIVE) return
+        if (channels.isEmpty()) {
+            silence.disarm()
+            silenceReconnects.clear()
+            return
+        }
+        val now = nowMillis()
+        // Only a tunnel with a subscription is watched.
+        when (silence.step(now, ThreadLocalRandom.current().nextLong(SilenceWatch.JITTER_MILLIS))) {
+            SilenceWatch.Action.REQUEST -> {
+                lastRefreshAt = System.nanoTime()
+                try {
+                    sendToRelay(request(gw))
+                } catch (e: IOException) {
+                    silence.unsent() // a probe never sent must not count as unanswered
+                }
+                return
+            }
+            SilenceWatch.Action.RESEND -> {
+                pendingRequest?.let { try { sendToRelay(it) } catch (ignored: IOException) {} }
+                return
+            }
+            SilenceWatch.Action.RECONNECT -> {
+                reconnect(gw, now)
+                return
+            }
+            SilenceWatch.Action.NONE -> {}
+        }
         if (System.nanoTime() - lastRefreshAt < refreshNanos) return
         lastRefreshAt = System.nanoTime()
         sendToRelay(request(gw))
     }
+
+    /**
+     * The relay has not answered a silent live flow: discover again at the configured
+     * address, which an anycast address maps to the next relay. The Advertisement then
+     * draws the Request and Update of [dispatch]. Caller holds [lock].
+     */
+    private fun reconnect(gw: AmtGateway, now: Long) {
+        silenceReconnects.removeAll { now - it >= SilenceWatch.DEAD_WINDOW_MILLIS }
+        silenceReconnects.addLast(now)
+        if (silenceReconnects.size >= SilenceWatch.DEAD_RECONNECTS) relayDead = true
+        restartDiscovery(gw, now)
+    }
+
+    /** Caller holds [lock]. */
+    private fun restartDiscovery(gw: AmtGateway, now: Long) {
+        pendingRequest = null
+        gw.reset()
+        relay = discovery
+        discovered = false
+        reconnecting = true
+        val message = gw.startDiscovery()
+        reconnectDiscovery = message
+        reconnectAt = now
+        reconnectResends = 0
+        try {
+            sendToRelay(message)
+        } catch (ignored: IOException) {
+            // Resent below.
+        }
+    }
+
+    /** A silence reconnect's Discovery, then its Request, is resent once a second, five times at most; then it starts over. */
+    private fun resendReconnect(gw: AmtGateway) {
+        val now = nowMillis()
+        if (now - reconnectAt < SilenceWatch.RESEND_MILLIS) return
+        // Nobody answered in time: start over rather than leave the tunnel down.
+        if (reconnectResends >= MAX_RECONNECT_RESENDS) return restartDiscovery(gw, now)
+        val message = reconnectDiscovery ?: pendingRequest?.takeIf { gw.state == AmtGateway.State.REQUESTING } ?: return
+        reconnectAt = now
+        reconnectResends++
+        try {
+            sendToRelay(message)
+        } catch (ignored: IOException) {
+        }
+    }
+
+    private fun nowMillis(): Long = TimeUnit.NANOSECONDS.toMillis(System.nanoTime())
 
     /** [pendingRequest], built if none is waiting. Caller holds [lock]. */
     private fun request(gw: AmtGateway): ByteArray = pendingRequest ?: run {
@@ -405,8 +528,10 @@ class AmtSession @JvmOverloads constructor(
         get() = checkNotNull(hostAddress)
 
     private companion object {
-        /** Receive timeout: the longest the refresh check waits when no datagram arrives. */
-        const val TICK_MILLIS = 1_000
+        /** Receive timeout: the longest the refresh and silence checks wait when no datagram arrives. */
+        const val TICK_MILLIS = 250
+
+        const val MAX_RECONNECT_RESENDS = 5
 
         /** Largest UDP datagram. */
         const val MAX_DATAGRAM = 65_535
