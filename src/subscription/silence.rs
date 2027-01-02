@@ -180,7 +180,10 @@ mod tests {
         let mut w = SilenceWatch::default();
         w.on_data(0);
         assert_eq!(w.step(2_000, 0), SilenceAction::Request);
-        assert!(w.probing(), "unanswered probe suppresses the RFC retransmission");
+        assert!(
+            w.probing(),
+            "unanswered probe suppresses the RFC retransmission"
+        );
         w.on_answer();
         assert!(!w.probing(), "an answered probe must not");
         assert_eq!(w.step(60_000, 0), SilenceAction::None);

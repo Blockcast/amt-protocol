@@ -882,6 +882,9 @@ impl<P: Platform> SubscriptionManager<P> {
             silence::SilenceAction::Request => {
                 if self.send_request(now_ms).is_err() {
                     self.silence.unsent();
+                    // No Request went out: start the silence anew so the tick
+                    // does not retry at once and spin.
+                    self.silence.hold(now_ms);
                 }
             }
             silence::SilenceAction::Resend => self.transmit_handshake_message()?,
