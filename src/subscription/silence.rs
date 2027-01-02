@@ -61,9 +61,9 @@ impl SilenceWatch {
         self.probe = None;
     }
 
-    /// A probe Request is out, answered or not.
+    /// A probe Request is out and no Query has answered it yet.
     pub fn probing(&self) -> bool {
-        self.probe.is_some()
+        matches!(&self.probe, Some(p) if !p.answered)
     }
 
     /// A Query came: the relay lives and only the source is quiet.
@@ -180,7 +180,9 @@ mod tests {
         let mut w = SilenceWatch::default();
         w.on_data(0);
         assert_eq!(w.step(2_000, 0), SilenceAction::Request);
+        assert!(w.probing(), "unanswered probe suppresses the RFC retransmission");
         w.on_answer();
+        assert!(!w.probing(), "an answered probe must not");
         assert_eq!(w.step(60_000, 0), SilenceAction::None);
         w.on_data(60_000);
         assert_eq!(w.step(62_000, 0), SilenceAction::Request, "data re-arms");
