@@ -503,8 +503,9 @@ class AmtSession @JvmOverloads constructor(
     private fun resendReconnect(gw: AmtGateway) {
         val now = nowMillis()
         if (now - reconnectAt < SilenceWatch.RESEND_MILLIS) return
-        // Nobody answered in time: start over rather than leave the tunnel down.
-        if (reconnectResends >= MAX_RECONNECT_RESENDS) return restartDiscovery(gw, now)
+        // Nobody answered in time: start over, counted like any silence reconnect so that
+        // a dead discovery address ends in onRelayDead.
+        if (reconnectResends >= MAX_RECONNECT_RESENDS) return reconnect(gw, now)
         val message = reconnectDiscovery ?: pendingRequest?.takeIf { gw.state == AmtGateway.State.REQUESTING } ?: return
         reconnectAt = now
         reconnectResends++

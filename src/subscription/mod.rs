@@ -913,7 +913,9 @@ impl<P: Platform> SubscriptionManager<P> {
     /// latest pair refuses the one our Updates and Teardown still carry.
     fn request_retransmission_ms(&self) -> Option<u64> {
         let sent = self.last_request_at_ms?;
+        // The silence probe resends its own Request; a second timer would double it.
         if self.inner.state() != GatewayState::Active
+            || self.silence.probing()
             || self.last_query_at_ms >= Some(sent)
             || self.request_retries >= self.max_retransmissions()
         {
@@ -3447,7 +3449,7 @@ mod tests {
         assert_ne!(nonce, 0, "a Request was sent");
         assert_eq!(m.state(), GatewayState::Active);
         // Only the query timer probes after the first answer: far fewer than one per 2 s.
-        assert!(requests < 45, "{requests} Requests in 90 s");
+        assert!(requests <= 4, "{requests} Requests in 90 s");
     }
 
     #[test]

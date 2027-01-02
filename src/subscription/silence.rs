@@ -61,6 +61,11 @@ impl SilenceWatch {
         self.probe = None;
     }
 
+    /// A probe Request is out, answered or not.
+    pub fn probing(&self) -> bool {
+        self.probe.is_some()
+    }
+
     /// A Query came: the relay lives and only the source is quiet.
     pub fn on_answer(&mut self) {
         if let Some(p) = &mut self.probe {

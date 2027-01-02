@@ -57,6 +57,8 @@ typedef enum {
     AMT_RESULT_NULL_POINTER = 7,
     /** No Gateway Address fields from the relay, so no Teardown can be built */
     AMT_RESULT_NO_GATEWAY_ADDRESS = 8,
+    /** The relay stopped answering a live flow, repeatedly; take another relay */
+    AMT_RESULT_RELAY_DEAD = 9,
     /** Unknown error */
     AMT_RESULT_UNKNOWN = 99,
 } amt_result_t;
