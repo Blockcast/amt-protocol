@@ -3425,6 +3425,7 @@ mod tests {
         feed_data(&mut m, 2_000);
         let mut t = 2_000;
         let mut nonce = 0;
+        let mut requests = 0;
         // 90 s of silence; the relay answers every Request with a Query.
         while t < 92_000 {
             t += 250;
@@ -3433,6 +3434,7 @@ mod tests {
                 if let Event::Transmit { payload, .. } = ev {
                     assert_ne!(payload[0], 0x01, "Discovery at {t}");
                     if payload[0] == 0x03 {
+                        requests += 1;
                         nonce =
                             u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
                         m.handle_datagram(&refresh_query(nonce, [9; 6]), t + 10)
@@ -3445,6 +3447,7 @@ mod tests {
         assert_ne!(nonce, 0, "a Request was sent");
         assert_eq!(m.state(), GatewayState::Active);
         // Only the query timer probes after the first answer: far fewer than one per 2 s.
+        assert!(requests < 45, "{requests} Requests in 90 s");
     }
 
     #[test]

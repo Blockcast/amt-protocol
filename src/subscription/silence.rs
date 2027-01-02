@@ -16,6 +16,7 @@ pub const SILENCE_JITTER_MS: u64 = 1_000;
 /// A step this much later than its deadline means the caller was not running
 /// (phone in the background, stalled tab, reader that did not read): the relay's
 /// answers lay unread, so the silence says nothing about it.
+// Limit: a host whose ticks are always >= this late never probes a dead relay.
 pub const SILENCE_AWAY_MS: u64 = 1_000;
 /// Silence reconnects to one relay within [`SILENCE_DEAD_WINDOW_MS`] after which
 /// another relay is wanted. Data does not reset the count.

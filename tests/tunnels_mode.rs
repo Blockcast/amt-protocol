@@ -290,7 +290,9 @@ async fn tunnels_mode_reports_not_alive_when_the_relay_stops_answering() {
             "--keepalive",
             "1",
             "--hold",
-            "5",
+            // Under 5 s: a relay quiet for 5 s under a live flow is rediscovered
+            // (silence watch), which reads as state_left_active, not the reason tested here.
+            "3",
             "--timeout",
             "5",
             "--json",
